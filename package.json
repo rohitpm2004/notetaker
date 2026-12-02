@@ -1,0 +1,12 @@
+{
+  "name": "meeting-note-taker",
+  "version": "1.0.0",
+  "description": "AI Meeting Note-Taker & Intelligence System",
+  "scripts": {
+    "server:dev": "npm run --prefix server dev",
+    "server:build": "npm run --prefix server build",
+    "server:test": "npm run --prefix server test",
+    "client:dev": "npm run --prefix client dev",
+    "client:build": "npm run --prefix client build"
+  }
+}

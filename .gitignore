@@ -1,0 +1,33 @@
+# Environment & Secrets (NEVER commit)
+**/.env
+.env.*
+!.env.example
+
+# Dependencies & Build Outputs
+**/node_modules/
+**/dist/
+
+# Local Dev Databases & OS Artifacts
+local_meetings_db.json
+server/local_meetings_db.json
+NUL
+
+# Browser Profiles, Google Auth State & Cookies (NEVER commit)
+.chrome_bot_session/
+bot_profile/
+bot_profiles/
+server/bot_profiles/
+bot-engine/.chrome/
+bot-engine/.chrome-worker-2/
+bot-engine/google_account.json
+bot-engine/google_auth.json
+bot-engine/google_auth.json.bak
+
+# Runtime Recordings, Uploads & Debug Captures
+uploads/
+server/uploads/
+bot-engine/assets/recordings/
+bot-engine/assets/screenshots/
+bot-engine/debug-videos/
+/*.png
+/*.mp3
