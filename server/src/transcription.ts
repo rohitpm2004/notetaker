@@ -125,7 +125,7 @@ export class WhisperTranscriptionService {
     ];
 
     try {
-      await execFileAsync(ffmpegBin, args);
+      await execFileAsync(ffmpegBin, args, { maxBuffer: 16 * 1024 * 1024 });
       return { audioPath: tempAudioPath, isTemporary: true };
     } catch {
       if (fs.existsSync(tempAudioPath)) {
@@ -162,7 +162,7 @@ export class WhisperTranscriptionService {
     ];
 
     try {
-      await execFileAsync(ffmpegBin, args);
+      await execFileAsync(ffmpegBin, args, { maxBuffer: 16 * 1024 * 1024 });
       const chunkFiles = fs
         .readdirSync(chunkDir)
         .filter((f) => f.endsWith('.mp3'))

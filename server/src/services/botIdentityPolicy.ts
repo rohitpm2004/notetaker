@@ -1,6 +1,7 @@
 import {
   BotIdentityMode,
   BotIdentityRecord,
+  MeetingEligibilityStatus,
   MeetingProvider,
   MeetingWorker,
   normalizeJoinStrategy,
@@ -34,6 +35,9 @@ export interface IdentitySelectionInput {
   organizerSelf?: boolean;
   attendees?: Array<{ email?: string; responseStatus?: string }>;
   employeeFirstName?: string;
+  ownerUserId?: string;
+  organizationId?: string;
+  preferredBotIdentityId?: string;
   botIdentities: BotIdentityRecord[];
   workers: MeetingWorker[];
   guestModeAllowed?: boolean;
@@ -44,6 +48,7 @@ export interface IdentitySelectionInput {
 
 export interface IdentitySelectionDecision {
   mode: BotIdentityMode;
+  eligibilityStatus: MeetingEligibilityStatus;
   botIdentity?: BotIdentityRecord;
   preferredWorkerId?: string;
   botDisplayName: string;
@@ -88,6 +93,7 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
     if (input.requireDedicatedAuth) {
       return {
         mode: 'BLOCKED_AUTH_REQUIRED',
+        eligibilityStatus: 'INELIGIBLE',
         botDisplayName: guestDisplayName,
         reason: 'Guest-only policy does not permit dedicated bot escalation',
         isInvitedAssistant: false,
@@ -96,6 +102,7 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
     }
     return {
       mode: 'GUEST_BEST_EFFORT',
+      eligibilityStatus: 'HOST_ADMISSION_REQUIRED',
       botDisplayName: guestDisplayName,
       reason: `Guest-only policy for ${input.provider}; joins as ${guestDisplayName} without dedicated bot`,
       isInvitedAssistant: false,
@@ -125,8 +132,14 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
     if (b.platform !== input.provider || !b.isEnabled || b.authStatus !== 'VALID' || !hasCredential) {
       return false;
     }
+    if (input.organizationId && b.organizationId && b.organizationId !== input.organizationId) {
+      return false;
+    }
+    if (b.ownerUserId && b.ownerUserId !== input.ownerUserId) {
+      return false;
+    }
     if (activeCount >= maxSlots) return false;
-    if (input.workers.length > 0 && b.assignedWorkerId && maxSlots === 1) {
+    if (input.workers.length > 0 && b.profileDir && b.assignedWorkerId && maxSlots === 1) {
       return idleWorkerIds.has(b.assignedWorkerId);
     }
     return true;
@@ -136,21 +149,40 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
     .map((bot) => {
       const botEmail = bot.email?.trim().toLowerCase();
       const botDomain = bot.workspaceDomain?.toLowerCase() || extractDomain(botEmail);
+      const isPreferred = Boolean(input.preferredBotIdentityId && bot.id === input.preferredBotIdentityId);
+      const isUserBackup = Boolean(input.ownerUserId && bot.ownerUserId === input.ownerUserId);
       const isInvited = groupInvited || Boolean(botEmail && attendeeEmails.has(botEmail));
       const sameDomain = Boolean(
         isWorkspaceOrganizer && botDomain && organizerDomain && botDomain === organizerDomain
       );
-      const score = (isInvited ? 10 : 0) + (sameDomain ? 5 : 0);
-      return { bot, isInvited, sameDomain, score };
+      const workerIdleAffinity = Boolean(bot.assignedWorkerId && idleWorkerIds.has(bot.assignedWorkerId));
+      const score =
+        (isPreferred ? 100 : 0) +
+        (isUserBackup ? 20 : 0) +
+        (isInvited ? 10 : 0) +
+        (sameDomain ? 5 : 0) +
+        (workerIdleAffinity ? 2 : 0);
+      return { bot, isPreferred, isUserBackup, isInvited, sameDomain, score };
     })
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const prioA = a.bot.priority ?? 100;
+      const prioB = b.bot.priority ?? 100;
+      if (prioA !== prioB) return prioA - prioB;
+      const usedA = a.bot.lastUsedAt ? new Date(a.bot.lastUsedAt).getTime() : 0;
+      const usedB = b.bot.lastUsedAt ? new Date(b.bot.lastUsedAt).getTime() : 0;
+      if (usedA !== usedB) return usedA - usedB;
+      return a.bot.id.localeCompare(b.bot.id);
+    });
 
   const anyDedicatedInvited = rankedDedicated.some((r) => r.isInvited);
+  const anyPreferred = rankedDedicated.some((r) => r.isPreferred);
 
-  // Guest-first mode: join as named user guest first unless dedicated bot is explicitly invited or required
-  if (strategy === 'GUEST_FIRST' && guestAllowed && !anyDedicatedInvited && !groupInvited) {
+  // Guest-first mode: join as named user guest first unless caller chose a preferred bot or dedicated bot was invited
+  if (strategy === 'GUEST_FIRST' && guestAllowed && !anyDedicatedInvited && !groupInvited && !anyPreferred) {
     return {
       mode: 'GUEST_BEST_EFFORT',
+      eligibilityStatus: 'HOST_ADMISSION_REQUIRED',
       botDisplayName: guestDisplayName,
       reason: isWorkspaceOrganizer
         ? `Guest-first for ${organizerDomain}; escalates once to dedicated bot if guest entry is blocked`
@@ -163,16 +195,28 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
   if (rankedDedicated.length > 0) {
     const chosen = rankedDedicated[0];
     const reasonParts: string[] = [];
+    if (chosen.isPreferred) {
+      reasonParts.push('User preferred bot account');
+    }
+    if (chosen.isUserBackup) {
+      reasonParts.push('Personal backup bot account');
+    }
     if (chosen.isInvited) {
       reasonParts.push(groupInvited ? 'Assistant group invited on calendar event' : 'Assistant invited on calendar event');
     }
     if (chosen.sameDomain) reasonParts.push(`Workspace domain match (${organizerDomain})`);
     if (reasonParts.length === 0) reasonParts.push(`Dedicated authenticated ${input.provider} bot pool`);
 
+    const preferredWorkerId =
+      chosen.bot.assignedWorkerId && (input.workers.length === 0 || idleWorkerIds.has(chosen.bot.assignedWorkerId))
+        ? chosen.bot.assignedWorkerId
+        : undefined;
+
     return {
       mode: 'DEDICATED_ACCOUNT',
+      eligibilityStatus: 'ELIGIBLE',
       botIdentity: chosen.bot,
-      preferredWorkerId: chosen.bot.assignedWorkerId,
+      preferredWorkerId,
       botDisplayName: chosen.bot.displayName || GENERIC_DEFAULT_BOT_NAME,
       reason: reasonParts.join('; '),
       isInvitedAssistant: chosen.isInvited,
@@ -184,6 +228,7 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
   if (guestAllowed) {
     return {
       mode: 'GUEST_BEST_EFFORT',
+      eligibilityStatus: 'HOST_ADMISSION_REQUIRED',
       botDisplayName: guestDisplayName,
       reason: isWorkspaceOrganizer
         ? `Org-permitted guest fallback for ${organizerDomain}; if host blocks guests, invite a dedicated assistant account`
@@ -195,6 +240,7 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
 
   return {
     mode: 'BLOCKED_AUTH_REQUIRED',
+    eligibilityStatus: 'INELIGIBLE',
     botDisplayName: guestDisplayName,
     reason: `Authenticated ${input.provider} service bot identity required; guest fallback is disabled by organization policy`,
     isInvitedAssistant: false,

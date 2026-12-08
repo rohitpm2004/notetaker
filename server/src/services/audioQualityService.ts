@@ -67,7 +67,7 @@ export class AudioQualityService {
     ];
 
     try {
-      const { stderr } = await execFileAsync(ffmpegBin, args);
+      const { stderr } = await execFileAsync(ffmpegBin, args, { maxBuffer: 16 * 1024 * 1024 });
       const output = stderr || '';
 
       // Check if audio stream exists

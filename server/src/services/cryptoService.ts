@@ -6,16 +6,19 @@ function deriveKey(secret: string): Buffer {
   return crypto.createHash('sha256').update(secret).digest();
 }
 
-function getConfiguredSecret(): string | undefined {
+function getConfiguredSecret(purpose: 'oauth' | 'bot_session' = 'oauth'): string | undefined {
+  if (purpose === 'bot_session' && process.env.BOT_SESSION_ENCRYPTION_KEY) {
+    return process.env.BOT_SESSION_ENCRYPTION_KEY;
+  }
   return process.env.OAUTH_TOKEN_ENCRYPTION_KEY || process.env.CALENDAR_TOKEN_ENCRYPTION_KEY || undefined;
 }
 
 // Master key derivation: require explicit key in production, allow deterministic dev key in non-production
-function getEncryptionKey(): Buffer {
-  const configured = getConfiguredSecret();
+function getEncryptionKey(purpose: 'oauth' | 'bot_session' = 'oauth'): Buffer {
+  const configured = getConfiguredSecret(purpose);
   if (configured) return deriveKey(configured);
   if (process.env.NODE_ENV === 'production') {
-    throw new Error('OAUTH_TOKEN_ENCRYPTION_KEY or CALENDAR_TOKEN_ENCRYPTION_KEY must be set in production.');
+    throw new Error('OAUTH_TOKEN_ENCRYPTION_KEY or BOT_SESSION_ENCRYPTION_KEY must be set in production.');
   }
   return deriveKey(LEGACY_DEV_KEY);
 }
@@ -30,12 +33,12 @@ function decryptWithKey(iv: Buffer, authTag: Buffer, cipherBase64: string, key: 
 }
 
 /**
- * Encrypt plaintext (e.g. Google OAuth refresh token) using AES-256-GCM
+ * Encrypt plaintext (e.g. Google OAuth refresh token or bot session cookies) using AES-256-GCM
  * Format: iv:authTag:ciphertext (base64)
  */
-export function encryptToken(plainText: string): string {
+export function encryptToken(plainText: string, purpose: 'oauth' | 'bot_session' = 'oauth'): string {
   if (!plainText) return '';
-  const key = getEncryptionKey();
+  const key = getEncryptionKey(purpose);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
 
@@ -48,9 +51,9 @@ export function encryptToken(plainText: string): string {
 
 /**
  * Decrypt ciphertext produced by encryptToken using AES-256-GCM.
- * Tries configured key first, with a single fallback to the legacy dev key during migration.
+ * Never falls back to LEGACY_DEV_KEY in production unless ALLOW_LEGACY_DEV_KEY_MIGRATION === 'true'.
  */
-export function decryptToken(encryptedPayload: string): string {
+export function decryptToken(encryptedPayload: string, purpose: 'oauth' | 'bot_session' = 'oauth'): string {
   if (!encryptedPayload) return '';
   const parts = encryptedPayload.split(':');
   if (parts.length !== 3) {
@@ -61,21 +64,45 @@ export function decryptToken(encryptedPayload: string): string {
   const iv = Buffer.from(ivBase64, 'base64');
   const authTag = Buffer.from(authTagBase64, 'base64');
 
-  const configured = getConfiguredSecret();
-  const primarySecret = configured || LEGACY_DEV_KEY;
+  const configured = getConfiguredSecret(purpose);
+  const sharedOauthSecret = getConfiguredSecret('oauth');
+  const primarySecret =
+    configured || (process.env.NODE_ENV === 'production' ? '' : LEGACY_DEV_KEY);
+  if (!primarySecret) {
+    throw new Error('Missing production encryption secret.');
+  }
 
   try {
     return decryptWithKey(iv, authTag, cipherBase64, deriveKey(primarySecret));
   } catch (err) {
+    if (purpose === 'bot_session' && sharedOauthSecret && sharedOauthSecret !== primarySecret) {
+      try {
+        return decryptWithKey(iv, authTag, cipherBase64, deriveKey(sharedOauthSecret));
+      } catch {
+        // fall through to explicit dev migration check
+      }
+    }
+    const allowLegacyFallback =
+      purpose === 'bot_session'
+        ? process.env.NODE_ENV !== 'production'
+          ? process.env.ALLOW_LEGACY_DEV_KEY_MIGRATION !== 'false'
+          : process.env.ALLOW_LEGACY_DEV_KEY_MIGRATION === 'true'
+        : process.env.ALLOW_LEGACY_DEV_KEY_MIGRATION !== 'false';
     const canFallbackToLegacy =
-      Boolean(configured) &&
-      configured !== LEGACY_DEV_KEY &&
-      process.env.ALLOW_LEGACY_DEV_KEY_MIGRATION !== 'false';
+      allowLegacyFallback && Boolean(configured) && configured !== LEGACY_DEV_KEY;
     if (!canFallbackToLegacy) {
       throw err;
     }
     return decryptWithKey(iv, authTag, cipherBase64, deriveKey(LEGACY_DEV_KEY));
   }
+}
+
+export function encryptBotCredentials(plainText: string): string {
+  return encryptToken(plainText, 'bot_session');
+}
+
+export function decryptBotCredentials(encryptedPayload: string): string {
+  return decryptToken(encryptedPayload, 'bot_session');
 }
 
 /**

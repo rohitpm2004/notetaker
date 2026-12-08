@@ -962,7 +962,9 @@ describe('Service-Owned AI Meeting Assistant (E2E Architecture Verification)', (
       },
       'admin'
     );
-    expect(profileBot.profileDir).toBe('/data/chrome-profiles/bot-1');
+    expect((profileBot as any).profileDir).toBeUndefined();
+    expect(profileBot.profileStorageReference).toBeTruthy();
+    expect((await db.getBotIdentityById(profileBot.id))?.profileDir).toBe('/data/chrome-profiles/bot-1');
     expect(profileBot.maxConcurrentSessions).toBe(1);
 
     // Mark bot VALID with profileDir (or storageState) and test single-session lease lock

@@ -1,0 +1,79 @@
+{
+  "family": "sampark-meeting-worker",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "2048",
+  "memory": "4096",
+  "executionRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/samparkWorkerTaskRole",
+  "containerDefinitions": [
+    {
+      "name": "chrome-cdp",
+      "image": "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/sampark-chrome-cdp:latest",
+      "essential": true,
+      "portMappings": [
+        { "containerPort": 9223, "protocol": "tcp" }
+      ],
+      "linuxParameters": {
+        "sharedMemorySize": 1024
+      },
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:9223/json/version >/dev/null && PULSE_SERVER=tcp:127.0.0.1:4713 pactl info >/dev/null"
+        ],
+        "interval": 5,
+        "timeout": 3,
+        "retries": 20
+      }
+    },
+    {
+      "name": "meeting-bot",
+      "image": "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/sampark-meeting-bot:latest",
+      "essential": true,
+      "portMappings": [
+        { "containerPort": 3000, "protocol": "tcp" }
+      ],
+      "dependsOn": [
+        { "containerName": "chrome-cdp", "condition": "HEALTHY" }
+      ],
+      "environment": [
+        { "name": "NODE_ENV", "value": "production" },
+        { "name": "GOOGLE_CHROME_CDP_URL", "value": "http://127.0.0.1:9223" },
+        { "name": "UPLOADER_TYPE", "value": "s3" },
+        { "name": "S3_BUCKET_NAME", "value": "<YOUR_RECORDINGS_BUCKET>" },
+        { "name": "S3_REGION", "value": "<AWS_REGION>" },
+        { "name": "NOTIFY_WEBHOOK_ENABLED", "value": "true" },
+        { "name": "WORKER_HEARTBEAT_INTERVAL_MS", "value": "15000" }
+      ],
+      "secrets": [
+        {
+          "name": "BOT_SERVICE_KEY",
+          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/BOT_SERVICE_KEY"
+        },
+        {
+          "name": "SCREENAPP_BACKEND_SERVICE_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/BOT_SERVICE_KEY"
+        },
+        {
+          "name": "NOTIFY_WEBHOOK_SECRET",
+          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/BOT_WEBHOOK_SECRET"
+        },
+        {
+          "name": "GROQ_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/GROQ_API_KEY"
+        },
+        {
+          "name": "DEEPSEEK_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/DEEPSEEK_API_KEY"
+        }
+      ],
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/health >/dev/null"],
+        "interval": 10,
+        "timeout": 3,
+        "retries": 6
+      }
+    }
+  ]
+}

@@ -4,6 +4,7 @@ import { DatabaseService, sanitizeTextValue } from '../database.js';
 import { WhisperTranscriptionService } from '../transcription.js';
 import { DeepSeekSummarizerService } from '../deepseek.js';
 import { WorkerManager } from '../services/workerManager.js';
+import { WorkerOrchestrator } from '../services/workerOrchestrator.js';
 import { BotIdentityManager } from '../services/botIdentityManager.js';
 import { verifyWebhookSignature } from '../services/security.js';
 import { finalizeMeeting } from '../services/finalization.js';
@@ -23,14 +24,22 @@ export function createWebhooksRouter(
   botIdentityManager?: BotIdentityManager,
   providerRegistry: ProviderRegistry = new ProviderRegistry(),
   recordingsDir: string = path.resolve(process.cwd(), 'recordings'),
-  scheduler?: Pick<MeetingScheduler, 'tick'>
+  scheduler?: Pick<MeetingScheduler, 'tick'>,
+  workerOrchestrator?: WorkerOrchestrator
 ): Router & { applyNormalizedEvent: (evt: NormalizedProviderEvent) => Promise<void> } {
   const router = Router() as Router & { applyNormalizedEvent: (evt: NormalizedProviderEvent) => Promise<void> };
 
-  async function releaseResources(sessionId: string) {
+  async function releaseResources(sessionId: string, execStatus: 'COMPLETED' | 'FAILED' = 'COMPLETED', reason?: string) {
     const session = await db.getSessionById(sessionId);
     if (session?.workerId) {
-      await workerManager.releaseWorker(session.workerId, sessionId);
+      if (workerOrchestrator) {
+        await workerOrchestrator.releaseWorkerSlot(session.workerId, sessionId, execStatus, reason);
+      } else {
+        await workerManager.releaseWorker(session.workerId, sessionId);
+        await db.completeWorkerExecutionByMeeting(sessionId, execStatus, reason).catch(() => {});
+      }
+    } else {
+      await db.completeWorkerExecutionByMeeting(sessionId, execStatus, reason).catch(() => {});
     }
     await botIdentityManager?.releaseLeaseBySession(sessionId);
   }
@@ -56,7 +65,10 @@ export function createWebhooksRouter(
 
     if (evt.nextState) {
       const updates: any = {};
-      if ((evt.nextState === 'ADMITTED' || evt.nextState === 'IN_MEETING') && !session.actualJoinAt) {
+      if (
+        (evt.nextState === 'ADMITTED' || evt.nextState === 'IN_MEETING' || evt.nextState === 'RECORDING') &&
+        !session.actualJoinAt
+      ) {
         const now = new Date();
         updates.actualJoinAt = now.toISOString();
         if (session.actualDispatchAt) {
@@ -73,6 +85,7 @@ export function createWebhooksRouter(
       });
 
       if (evt.nextState === 'WAITING_FOR_ADMISSION') {
+        await db.updateReservationState(evt.sessionId, 'WAITING_FOR_HOST').catch(() => {});
         eventBus.publish({
           type: 'WAITING_FOR_ADMISSION',
           meetingId: evt.sessionId,
@@ -81,22 +94,73 @@ export function createWebhooksRouter(
           message: 'Sampark Saathi Assistant is waiting for the meeting host to admit it.',
           timestamp: new Date().toISOString(),
         });
+      } else if (evt.nextState === 'IN_MEETING' || evt.nextState === 'RECORDING') {
+        await db.updateReservationState(evt.sessionId, 'RECORDING').catch(() => {});
+        await db.heartbeatReservation(evt.sessionId).catch(() => {});
+      } else if (evt.nextState === 'FINALIZING' || evt.nextState === 'PROCESSING') {
+        await db.updateReservationState(evt.sessionId, 'FINALIZING').catch(() => {});
       }
 
       const failedWorkerId = session.workerId;
-      if (
+      // Separate Google identity auth expiration from infrastructure/host failures
+      const isBotGoogleAuthFailure =
+        Boolean(session.botIdentityId) &&
+        session.identityMode === 'DEDICATED_ACCOUNT' &&
+        (evt.errorCode === 'SIGN_IN_PAGE' ||
+          evt.errorCode === 'BOT_GOOGLE_SESSION_EXPIRED' ||
+          evt.errorCode === 'SESSION_EXPIRED' ||
+          evt.errorCode === 'GOOGLE_AUTH_REVOKED');
+
+      if (isBotGoogleAuthFailure && session.botIdentityId && botIdentityManager) {
+        const affectedBot = await botIdentityManager.markReauthRequired(
+          session.botIdentityId,
+          evt.errorCode || 'SESSION_EXPIRED',
+          evt.errorMessage || 'Google session expired during meeting join.',
+          'webhook'
+        ).catch(() => null);
+        if (affectedBot) {
+          eventBus.publish({
+            type: 'BOT_REAUTH_REQUIRED',
+            meetingId: evt.sessionId,
+            orgId: session.orgId,
+            state: 'REAUTH_REQUIRED',
+            message: `Bot account ${affectedBot.email || affectedBot.displayName} requires reauthentication (${evt.errorCode || 'SESSION_EXPIRED'}).`,
+            metadata: {
+              botIdentityId: affectedBot.id,
+              email: affectedBot.email,
+              ownerUserId: affectedBot.ownerUserId,
+            },
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+
+      if (evt.nextState === 'COMPLETED') {
+        await releaseResources(evt.sessionId, 'COMPLETED');
+      } else if (
         evt.nextState === 'FAILED' ||
+        evt.nextState === 'CANCELLED' ||
+        evt.nextState === 'JOIN_FAILED' ||
         evt.nextState === 'ACCESS_DENIED' ||
         evt.nextState === 'AUTHENTICATION_REQUIRED' ||
         evt.nextState === 'ORGANIZATION_POLICY_BLOCKED' ||
         evt.nextState === 'ADMISSION_TIMEOUT'
       ) {
-        await releaseResources(evt.sessionId);
+        await releaseResources(evt.sessionId, 'FAILED', evt.errorCode || evt.errorMessage);
       }
 
+      const GUEST_ESCALATABLE_STATES = new Set([
+        'AUTHENTICATION_REQUIRED',
+        'ORGANIZATION_POLICY_BLOCKED',
+        'JOIN_FAILED',
+        'FAILED',
+      ]);
+
       if (
-        evt.nextState === 'AUTHENTICATION_REQUIRED' &&
+        GUEST_ESCALATABLE_STATES.has(evt.nextState) &&
         evt.errorCode !== 'GOOGLE_SECURITY_CHALLENGE' &&
+        evt.errorCode !== 'HOST_DENIED' &&
+        !session.actualJoinAt &&
         session.identityMode === 'GUEST_BEST_EFFORT' &&
         !session.guestEscalationUsed
       ) {
@@ -104,7 +168,9 @@ export function createWebhooksRouter(
         if (normalizeJoinStrategy(orgPolicy.joinStrategy) === 'GUEST_FIRST') {
           const decision = selectJoinIdentityPolicy({
             provider: session.provider,
-            botIdentities: await db.getBotIdentities(),
+            ownerUserId: session.createdBy,
+            organizationId: session.orgId,
+            botIdentities: await db.getBotIdentitiesByOrg(session.orgId),
             workers: await db.getWorkers(),
             guestModeAllowed: false,
             requireDedicatedAuth: true,

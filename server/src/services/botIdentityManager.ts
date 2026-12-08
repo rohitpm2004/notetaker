@@ -1,13 +1,76 @@
+import crypto from 'node:crypto';
 import { DatabaseService } from '../database.js';
-import { decryptToken, encryptToken } from './cryptoService.js';
+import { decryptBotCredentials, encryptBotCredentials } from './cryptoService.js';
 import {
   BotAuthType,
   BotIdentityAuditLog,
   BotIdentityAuthStatus,
   BotIdentityRecord,
+  deriveCanonicalBotStatus,
   MeetingProvider,
+  PoolCapacitySummary,
   PublicBotIdentity,
 } from '../types.js';
+
+const GOOGLE_AUTH_COOKIE_NAMES = new Set([
+  'SID',
+  '__Secure-3PSID',
+  'SSID',
+  'SAPISID',
+  '__Secure-1PSID',
+  'HSID',
+]);
+
+function isGoogleDomain(domain?: string): boolean {
+  if (!domain) return true;
+  return domain.trim().toLowerCase().endsWith('google.com');
+}
+
+export function validateGoogleStorageState(
+  rawState: unknown,
+  platform: MeetingProvider = 'GOOGLE_MEET'
+): { valid: boolean; reason?: string; cookies: Array<Record<string, any>> } {
+  const state = rawState as { cookies?: unknown } | null | undefined;
+  if (!state || !Array.isArray(state.cookies) || state.cookies.length === 0) {
+    return { valid: false, reason: 'Captured browser storageState has no cookies.', cookies: [] };
+  }
+
+  for (const cookie of state.cookies) {
+    if (
+      !cookie ||
+      typeof cookie !== 'object' ||
+      typeof (cookie as any).name !== 'string' ||
+      !(cookie as any).name.trim() ||
+      typeof (cookie as any).value !== 'string' ||
+      (cookie as any).value.length === 0
+    ) {
+      return { valid: false, reason: 'Every cookie in storageState must have a non-empty string name and value.', cookies: [] };
+    }
+  }
+
+  const cookies = state.cookies as Array<Record<string, any>>;
+  if (platform === 'GOOGLE_MEET') {
+    const hasGoogleAuthCookie = cookies.some(
+      (c) => GOOGLE_AUTH_COOKIE_NAMES.has(String(c.name)) && isGoogleDomain(c.domain)
+    );
+    if (!hasGoogleAuthCookie) {
+      return {
+        valid: false,
+        reason:
+          'Google Meet storageState requires at least one Google auth cookie (SID, __Secure-3PSID, SSID, SAPISID, __Secure-1PSID, or HSID) for google.com.',
+        cookies: [],
+      };
+    }
+  }
+
+  return { valid: true, cookies };
+}
+
+function createHttpError(message: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
 
 export class BotIdentityManager {
   constructor(private readonly db: DatabaseService) {}
@@ -18,7 +81,7 @@ export class BotIdentityManager {
    */
   public async seedDefaultBotIdentities(): Promise<void> {
     const existing = await this.db.getBotIdentities();
-    if (existing.length > 0) return;
+    if (existing.filter((b) => !b.ownerUserId).length > 0) return;
 
     const rawUrls = process.env.MEETING_BOT_URLS || process.env.MEETING_BOT_URL || 'http://localhost:3001';
     const workerCount = Math.max(2, rawUrls.split(',').filter((u) => u.trim()).length);
@@ -26,12 +89,18 @@ export class BotIdentityManager {
 
     for (let i = 1; i <= workerCount; i++) {
       const workerId = `worker-${i}`;
+      const id = `bot_assistant_${i}`;
       const record: BotIdentityRecord = {
-        id: `bot_assistant_${i}`,
+        id,
         displayName: `Sampark Saathi Assistant ${i}`,
         platform: 'GOOGLE_MEET',
+        organizationId: 'default-org',
         assignedWorkerId: workerId,
+        profileStorageReference: `prof_${id}`,
         authStatus: 'UNCONFIGURED',
+        identityStatus: 'PENDING_CONNECTION',
+        verificationStatus: 'UNVERIFIED',
+        priority: 100 + i,
         isEnabled: true,
         createdAt: now,
         updatedAt: now,
@@ -47,16 +116,322 @@ export class BotIdentityManager {
   }
 
   public toPublicDto(record: BotIdentityRecord): PublicBotIdentity {
-    const { encryptedStorageState, ...safe } = record;
+    const { encryptedStorageState, profileDir: _profileDir, ...safe } = record;
     return {
       ...safe,
+      organizationId: record.organizationId || 'default-org',
+      profileStorageReference: record.profileStorageReference || `prof_${record.id}`,
       hasCredentials: Boolean(encryptedStorageState && encryptedStorageState.length > 0),
+      canonicalStatus: deriveCanonicalBotStatus(record),
     };
+  }
+
+  public validateGoogleStorageState(
+    rawState: unknown,
+    platform: MeetingProvider = 'GOOGLE_MEET'
+  ): { valid: boolean; reason?: string; cookies: Array<Record<string, any>> } {
+    return validateGoogleStorageState(rawState, platform);
   }
 
   public async listPublicIdentities(): Promise<PublicBotIdentity[]> {
     const list = await this.db.getBotIdentities();
     return list.map((b) => this.toPublicDto(b));
+  }
+
+  public async listUserIdentities(userId: string, organizationId?: string): Promise<PublicBotIdentity[]> {
+    const list = await this.db.getBotIdentitiesByOwner(userId, organizationId);
+    return list.map((b) => this.toPublicDto(b));
+  }
+
+  public async listOrgIdentities(organizationId: string): Promise<PublicBotIdentity[]> {
+    const list = await this.db.getBotIdentitiesByOrg(organizationId);
+    return list.map((b) => this.toPublicDto(b));
+  }
+
+  public async assertOwnedByUser(
+    botIdentityId: string,
+    userId: string,
+    organizationId?: string
+  ): Promise<BotIdentityRecord> {
+    const record = await this.db.getBotIdentityById(botIdentityId);
+    if (!record) {
+      throw createHttpError(`Bot identity ${botIdentityId} not found.`, 404);
+    }
+    if (record.ownerUserId !== userId) {
+      throw createHttpError(`Forbidden: bot identity ${botIdentityId} is not owned by this user.`, 403);
+    }
+    if (organizationId && record.organizationId && record.organizationId !== organizationId) {
+      throw createHttpError(`Forbidden: bot identity ${botIdentityId} belongs to a different organization.`, 403);
+    }
+    return record;
+  }
+
+  public async registerUserBotAccount(input: {
+    id?: string;
+    ownerUserId: string;
+    organizationId: string;
+    displayName: string;
+    email?: string;
+    platform?: MeetingProvider;
+    priority?: number;
+    isEnabled?: boolean;
+    avatarUrl?: string;
+    maxBotsPerUser?: number;
+  }): Promise<PublicBotIdentity> {
+    const cleanDisplayName = input.displayName?.trim();
+    if (!cleanDisplayName) {
+      throw createHttpError('displayName is required.', 400);
+    }
+
+    const cleanEmail = input.email?.trim().toLowerCase() || undefined;
+    const workspaceDomain = cleanEmail && cleanEmail.includes('@') ? cleanEmail.split('@')[1] : undefined;
+    const userBots = await this.db.getBotIdentitiesByOwner(input.ownerUserId, input.organizationId);
+
+    const requestedId = input.id?.trim();
+    let existing: BotIdentityRecord | null = null;
+    if (requestedId) {
+      existing = await this.assertOwnedByUser(requestedId, input.ownerUserId, input.organizationId);
+    }
+
+    if (cleanEmail) {
+      const duplicate = userBots.find(
+        (b) => b.email?.trim().toLowerCase() === cleanEmail && b.id !== requestedId
+      );
+      if (duplicate) {
+        throw createHttpError(
+          `Bot account with email ${cleanEmail} is already registered in your bot pool.`,
+          409
+        );
+      }
+    }
+
+    if (!existing) {
+      const orgPolicy = await this.db.getOrgPolicy(input.organizationId);
+      const quotaLimit =
+        input.maxBotsPerUser ?? orgPolicy.maxBotsPerUser ?? Number(process.env.MAX_BOTS_PER_USER || 5);
+      if (userBots.length >= quotaLimit) {
+        throw createHttpError(
+          `Bot account limit reached (${quotaLimit} max bots per user). Remove an unused bot before adding another.`,
+          403
+        );
+      }
+    }
+
+    const id = requestedId || `bot_usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const now = new Date().toISOString();
+    const platform = input.platform ?? existing?.platform ?? 'GOOGLE_MEET';
+    const authType: BotAuthType =
+      existing?.authType ||
+      (platform === 'ZOOM'
+        ? 'ZOOM_SERVICE_ACCOUNT'
+        : platform === 'MS_TEAMS'
+        ? 'TEAMS_M365_SERVICE'
+        : 'LEGACY_COOKIE_SESSION');
+
+    const record: BotIdentityRecord = {
+      id,
+      displayName: cleanDisplayName,
+      email: cleanEmail ?? existing?.email,
+      workspaceDomain: workspaceDomain ?? existing?.workspaceDomain,
+      platform,
+      ownerUserId: input.ownerUserId,
+      organizationId: input.organizationId,
+      avatarUrl: input.avatarUrl ?? existing?.avatarUrl,
+      authType,
+      profileStorageReference: existing?.profileStorageReference || `prof_${id}`,
+      maxConcurrentSessions: 1,
+      activeSessionCount: existing?.activeSessionCount ?? 0,
+      assignedWorkerId: undefined,
+      encryptedStorageState: existing?.encryptedStorageState,
+      authStatus: existing?.authStatus || 'UNCONFIGURED',
+      identityStatus: existing?.identityStatus || 'PENDING_CONNECTION',
+      verificationStatus: existing?.verificationStatus || 'UNVERIFIED',
+      activeSessionId: existing?.activeSessionId,
+      isEnabled: input.isEnabled ?? existing?.isEnabled ?? true,
+      priority: input.priority ?? existing?.priority ?? 100,
+      lastAuthenticatedAt: existing?.lastAuthenticatedAt,
+      lastVerifiedAt: existing?.lastVerifiedAt,
+      lastUsedAt: existing?.lastUsedAt,
+      lastErrorCode: existing?.lastErrorCode,
+      lastErrorMessage: existing?.lastErrorMessage,
+      credentialKeyVersion: existing?.credentialKeyVersion || 'v1',
+      credentialRevokedAt: existing?.credentialRevokedAt,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+
+    const saved = await this.db.upsertBotIdentity(record);
+    await this.db.recordBotIdentityAudit({
+      botIdentityId: saved.id,
+      actorUserId: input.ownerUserId,
+      action: existing ? 'UPDATED' : 'REGISTERED',
+      metadata: {
+        email: saved.email,
+        platform: saved.platform,
+        organizationId: saved.organizationId,
+        displayName: saved.displayName,
+      },
+    });
+    return this.toPublicDto(saved);
+  }
+
+  public async updateUserBotAccount(
+    botIdentityId: string,
+    userId: string,
+    patch: { displayName?: string; isEnabled?: boolean; priority?: number }
+  ): Promise<PublicBotIdentity> {
+    const existing = await this.assertOwnedByUser(botIdentityId, userId);
+    const now = new Date().toISOString();
+    const updatedRecord: BotIdentityRecord = {
+      ...existing,
+      displayName: patch.displayName !== undefined ? patch.displayName.trim() || existing.displayName : existing.displayName,
+      isEnabled: patch.isEnabled !== undefined ? patch.isEnabled : existing.isEnabled,
+      priority: patch.priority !== undefined ? patch.priority : existing.priority,
+      updatedAt: now,
+    };
+    updatedRecord.identityStatus = deriveCanonicalBotStatus(updatedRecord);
+
+    const saved = await this.db.upsertBotIdentity(updatedRecord);
+    await this.db.recordBotIdentityAudit({
+      botIdentityId: saved.id,
+      actorUserId: userId,
+      action: 'UPDATED',
+      metadata: {
+        displayName: saved.displayName,
+        isEnabled: saved.isEnabled,
+        priority: saved.priority,
+      },
+    });
+    return this.toPublicDto(saved);
+  }
+
+  public async removeBotIdentity(
+    botIdentityId: string,
+    actorUserId: string,
+    isAdmin: boolean,
+    organizationId?: string
+  ): Promise<void> {
+    const existing = await this.db.getBotIdentityById(botIdentityId);
+    if (!existing) {
+      throw createHttpError(`Bot identity ${botIdentityId} not found.`, 404);
+    }
+    if (!isAdmin && existing.ownerUserId !== actorUserId) {
+      throw createHttpError(`Forbidden: bot identity ${botIdentityId} is not owned by this user.`, 403);
+    }
+    if (organizationId && existing.organizationId && existing.organizationId !== organizationId) {
+      throw createHttpError(`Forbidden: bot identity ${botIdentityId} belongs to a different organization.`, 403);
+    }
+
+    const activeCount = existing.activeSessionCount ?? (existing.activeSessionId ? 1 : 0);
+    if (activeCount > 0) {
+      throw createHttpError(
+        `Cannot remove bot identity ${botIdentityId} while it is BUSY in an active meeting.`,
+        409
+      );
+    }
+
+    await this.db.recordBotIdentityAudit({
+      botIdentityId: existing.id,
+      actorUserId,
+      action: 'REMOVED',
+      metadata: { email: existing.email, ownerUserId: existing.ownerUserId },
+    });
+    await this.db.deleteBotIdentity(botIdentityId);
+  }
+
+  public async computePoolCapacitySummary(userId: string, orgId: string): Promise<PoolCapacitySummary> {
+    const [userBots, orgBots, workers, orgPolicy, activeMeetingsForUser, orgSessions] = await Promise.all([
+      this.db.getBotIdentitiesByOwner(userId, orgId),
+      this.db.getBotIdentitiesByOrg(orgId),
+      this.db.getWorkers(),
+      this.db.getOrgPolicy(orgId),
+      this.db.countActiveSessionsByUser(userId, orgId),
+      this.db.getAllSessions(orgId),
+    ]);
+
+    const visibleBots = orgBots.filter((b) => !b.ownerUserId || b.ownerUserId === userId);
+    let available = 0;
+    let busy = 0;
+    let needsAttention = 0;
+    let disabled = 0;
+
+    for (const bot of visibleBots) {
+      const status = deriveCanonicalBotStatus(bot);
+      if (status === 'READY') available++;
+      else if (status === 'BUSY') busy++;
+      else if (status === 'DISABLED') disabled++;
+      else if (status === 'PENDING_CONNECTION' || status === 'REAUTH_REQUIRED' || status === 'AUTH_FAILED') {
+        needsAttention++;
+      }
+    }
+
+    const healthyWorkers = workers.filter((w) => w.status !== 'OFFLINE' && w.status !== 'DRAINING');
+    const totalSlots = healthyWorkers.reduce((sum, w) => sum + Math.max(0, w.maxCapacity || 1), 0);
+    const freeSlots = healthyWorkers.reduce(
+      (sum, w) => sum + (w.status === 'IDLE' ? Math.max(0, w.capacity) : 0),
+      0
+    );
+    const occupiedSlots = Math.max(0, totalSlots - freeSlots);
+    const unhealthyWorkers = workers.filter((w) => w.status === 'OFFLINE' || w.status === 'DRAINING').length;
+    const queuedMeetings = orgSessions.filter((s) => s.state === 'QUEUED').length;
+
+    return {
+      botPool: {
+        total: visibleBots.length,
+        available,
+        busy,
+        needsAttention,
+        disabled,
+      },
+      workerPool: {
+        totalSlots,
+        occupiedSlots,
+        freeSlots,
+        unhealthyWorkers,
+        queuedMeetings,
+        maxGlobalActiveMeetings:
+          orgPolicy.maxActiveMeetingsPerTenant ?? Number(process.env.MAX_GLOBAL_ACTIVE_MEETINGS || 10),
+        orchestratorMode: process.env.WORKER_ORCHESTRATOR_MODE || 'POOL',
+      },
+      quota: {
+        maxBotsPerUser: orgPolicy.maxBotsPerUser ?? Number(process.env.MAX_BOTS_PER_USER || 5),
+        usedBots: userBots.length,
+        maxActiveMeetingsPerUser:
+          orgPolicy.maxActiveMeetingsPerUser ?? Number(process.env.MAX_ACTIVE_MEETINGS_PER_USER || 3),
+        activeMeetingsForUser,
+      },
+    };
+  }
+
+  public getPersonalBackupIdentityId(userId: string): string {
+    const safeSuffix = userId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return safeSuffix.length <= 54
+      ? `bot_user_${safeSuffix}`
+      : `bot_u_${crypto.createHash('sha1').update(userId).digest('hex')}`;
+  }
+
+  public async getUserBackupIdentity(userId: string): Promise<PublicBotIdentity | null> {
+    const all = await this.db.getBotIdentities();
+    const expectedId = this.getPersonalBackupIdentityId(userId);
+    const found = all.find((b) => b.ownerUserId === userId || b.id === expectedId);
+    return found ? this.toPublicDto(found) : null;
+  }
+
+  public async ensureUserBackupIdentity(userId: string, email: string): Promise<PublicBotIdentity> {
+    const cleanEmail = email.trim().toLowerCase();
+    const existing = await this.getUserBackupIdentity(userId);
+    return this.registerOrUpdateIdentity(
+      {
+        id: existing?.id || this.getPersonalBackupIdentityId(userId),
+        displayName: existing?.displayName || 'Personal Backup Bot',
+        email: cleanEmail,
+        platform: 'GOOGLE_MEET',
+        ownerUserId: userId,
+        maxConcurrentSessions: 2,
+        isEnabled: true,
+      },
+      userId
+    );
   }
 
   public async registerOrUpdateIdentity(
@@ -65,6 +440,8 @@ export class BotIdentityManager {
       displayName: string;
       email?: string;
       platform?: MeetingProvider;
+      ownerUserId?: string;
+      organizationId?: string;
       authType?: BotAuthType;
       providerLoginId?: string;
       providerLoginGroupId?: string;
@@ -98,6 +475,9 @@ export class BotIdentityManager {
       email: cleanEmail ?? existing?.email,
       workspaceDomain: workspaceDomain ?? existing?.workspaceDomain,
       platform: input.platform ?? existing?.platform ?? 'GOOGLE_MEET',
+      ownerUserId: input.ownerUserId !== undefined ? input.ownerUserId : existing?.ownerUserId,
+      organizationId: input.organizationId ?? existing?.organizationId ?? 'default-org',
+      profileStorageReference: existing?.profileStorageReference || `prof_${id}`,
       authType,
       providerLoginId: input.providerLoginId ?? existing?.providerLoginId,
       providerLoginGroupId: input.providerLoginGroupId ?? existing?.providerLoginGroupId,
@@ -149,22 +529,31 @@ export class BotIdentityManager {
     if (!existing) {
       throw new Error(`Bot identity ${botIdentityId} not found.`);
     }
-    if (!Array.isArray(storageState?.cookies) || storageState.cookies.length === 0) {
-      throw new Error('Captured browser storageState has no cookies.');
+    const validation = validateGoogleStorageState(storageState, existing.platform);
+    if (!validation.valid) {
+      throw createHttpError(validation.reason || 'Invalid storageState.', 400);
     }
 
     const cleanEmail = email.trim().toLowerCase();
     const workspaceDomain = cleanEmail.includes('@') ? cleanEmail.split('@')[1] : undefined;
-    const encryptedStorageState = encryptToken(JSON.stringify(storageState));
+    const encryptedStorageState = encryptBotCredentials(JSON.stringify(storageState));
     const now = new Date().toISOString();
 
     const updated = await this.db.upsertBotIdentity({
       ...existing,
       email: cleanEmail,
       workspaceDomain,
+      profileStorageReference: existing.profileStorageReference || `prof_${existing.id}`,
       encryptedStorageState,
       authStatus: 'VALID',
+      identityStatus: 'READY',
+      verificationStatus: 'VERIFIED',
+      lastAuthenticatedAt: now,
       lastVerifiedAt: now,
+      lastErrorCode: undefined,
+      lastErrorMessage: undefined,
+      credentialKeyVersion: 'v1',
+      credentialRevokedAt: undefined,
       updatedAt: now,
     });
 
@@ -172,7 +561,7 @@ export class BotIdentityManager {
       botIdentityId,
       actorUserId,
       action: 'AUTHENTICATED',
-      metadata: { email: cleanEmail, cookieCount: storageState.cookies.length },
+      metadata: { email: cleanEmail, cookieCount: validation.cookies.length },
     });
 
     return this.toPublicDto(updated);
@@ -212,15 +601,16 @@ export class BotIdentityManager {
 
     let valid = false;
     try {
-      const storageState = JSON.parse(decryptToken(existing.encryptedStorageState));
+      const storageState = JSON.parse(decryptBotCredentials(existing.encryptedStorageState));
       const cookies: any[] = Array.isArray(storageState?.cookies) ? storageState.cookies : [];
       if (existing.platform === 'ZOOM' || existing.platform === 'MS_TEAMS') {
         valid = cookies.length > 0 || Boolean(storageState?.serviceToken);
       } else {
-        const hasSid = cookies.some((c) => c.name === 'SID' || c.name === 'SSID' || c.name === '__Secure-3PSID');
+        const googleCookies = cookies.filter((c) => isGoogleDomain(c?.domain));
+        const hasSid = googleCookies.some((c) => GOOGLE_AUTH_COOKIE_NAMES.has(String(c?.name)));
 
         if (hasSid) {
-          const cookieStr = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+          const cookieStr = googleCookies.map((c) => `${c.name}=${c.value}`).join('; ');
           const res = await fetch('https://accounts.google.com/ManageAccount', {
             headers: {
               Cookie: cookieStr,
@@ -251,7 +641,13 @@ export class BotIdentityManager {
     const updated = await this.db.upsertBotIdentity({
       ...existing,
       authStatus: nextStatus,
+      identityStatus: valid
+        ? deriveCanonicalBotStatus({ ...existing, authStatus: 'VALID' })
+        : 'REAUTH_REQUIRED',
+      verificationStatus: valid ? 'VERIFIED' : 'EXPIRED',
       lastVerifiedAt: valid ? now : existing.lastVerifiedAt,
+      lastErrorCode: valid ? undefined : 'SESSION_EXPIRED',
+      lastErrorMessage: valid ? undefined : 'Bot session cookies expired or invalidated. Re-authentication required.',
       updatedAt: now,
     });
 
@@ -265,14 +661,46 @@ export class BotIdentityManager {
     return { valid, status: nextStatus, identity: this.toPublicDto(updated) };
   }
 
-  public async claimLease(botIdentityId: string, sessionId: string, actorUserId = 'scheduler'): Promise<boolean> {
-    const ok = await this.db.claimBotIdentityLease(botIdentityId, sessionId);
+  public async markReauthRequired(
+    botIdentityId: string,
+    code: string,
+    message: string,
+    actorUserId = 'system'
+  ): Promise<PublicBotIdentity | null> {
+    const existing = await this.db.getBotIdentityById(botIdentityId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const updated = await this.db.upsertBotIdentity({
+      ...existing,
+      authStatus: 'EXPIRED',
+      identityStatus: 'REAUTH_REQUIRED',
+      verificationStatus: 'EXPIRED',
+      lastErrorCode: code,
+      lastErrorMessage: message,
+      updatedAt: now,
+    });
+    await this.db.recordBotIdentityAudit({
+      botIdentityId,
+      actorUserId,
+      action: 'REAUTH_REQUIRED',
+      metadata: { code, message },
+    });
+    return this.toPublicDto(updated);
+  }
+
+  public async claimLease(
+    botIdentityId: string,
+    sessionId: string,
+    actorUserId = 'scheduler',
+    options?: { workerId?: string; ttlSeconds?: number; idempotencyKey?: string }
+  ): Promise<boolean> {
+    const ok = await this.db.claimBotIdentityLease(botIdentityId, sessionId, options);
     if (ok) {
       await this.db.recordBotIdentityAudit({
         botIdentityId,
         actorUserId,
         action: 'LEASED',
-        metadata: { sessionId },
+        metadata: { sessionId, workerId: options?.workerId },
       });
     }
     return ok;
@@ -305,7 +733,7 @@ export class BotIdentityManager {
     if (effectiveMax <= 1 && record.activeSessionId && record.activeSessionId !== sessionId) {
       throw new Error(`Security violation: bot identity ${botIdentityId} is leased to another session.`);
     }
-    return JSON.parse(decryptToken(record.encryptedStorageState));
+    return JSON.parse(decryptBotCredentials(record.encryptedStorageState));
   }
 
   /**
@@ -317,12 +745,17 @@ export class BotIdentityManager {
       throw new Error(`Bot identity ${botIdentityId} not found.`);
     }
 
+    const now = new Date().toISOString();
     const updated = await this.db.upsertBotIdentity({
       ...existing,
       encryptedStorageState: undefined,
       authStatus: 'REVOKED',
+      identityStatus: 'DISABLED',
+      verificationStatus: 'REVOKED',
       activeSessionId: undefined,
-      updatedAt: new Date().toISOString(),
+      activeSessionCount: 0,
+      credentialRevokedAt: now,
+      updatedAt: now,
     });
 
     await this.db.recordBotIdentityAudit({

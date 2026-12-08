@@ -21,7 +21,9 @@ export interface MeetingNotificationEvent {
     | 'INTELLIGENCE_READY'
     | 'PROCESSING_FAILED'
     | 'MEETING_CANCELLED'
-    | 'WORKER_HEARTBEAT';
+    | 'WORKER_HEARTBEAT'
+    | 'BOT_REAUTH_REQUIRED'
+    | 'WORKER_CAPACITY_QUEUED';
   meetingId: string;
   orgId?: string;
   state?: string;

@@ -208,6 +208,7 @@ export class NativeMeetingBotService {
     } catch (err: any) {
       console.error(`[BOT] Error during bot join: ${err.message}`);
       session.status = 'FAILED';
+      throw err;
     }
   }
 

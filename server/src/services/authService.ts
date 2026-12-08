@@ -23,8 +23,17 @@ export class AuthService {
   private static getSessionSecret(): Buffer {
     const rawSecret =
       process.env.SESSION_SECRET ||
-      process.env.CALENDAR_TOKEN_ENCRYPTION_KEY ||
-      'sampark-saathi-default-secret-change-in-production-32b';
+      process.env.OAUTH_TOKEN_ENCRYPTION_KEY ||
+      process.env.CALENDAR_TOKEN_ENCRYPTION_KEY;
+    if (!rawSecret) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('SESSION_SECRET or OAUTH_TOKEN_ENCRYPTION_KEY must be set in production.');
+      }
+      return crypto
+        .createHash('sha256')
+        .update('sampark-saathi-default-secret-change-in-production-32b')
+        .digest();
+    }
     return crypto.createHash('sha256').update(rawSecret).digest();
   }
 

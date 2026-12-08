@@ -187,7 +187,7 @@ export function createCalendarRouter(
       }
       const [events, botIdentities, workers, ownerProfile, orgPolicy] = await Promise.all([
         db.getCalendarEventsByConnection(conn.id),
-        db.getBotIdentities(),
+        db.getBotIdentitiesByOrg(orgId),
         db.getWorkers(),
         db.getUserById(userId),
         db.getOrgPolicy(orgId),
@@ -196,10 +196,11 @@ export function createCalendarRouter(
       const hasWriteScope = (conn.grantedScopes || []).some(
         (s) => s.includes('auth/calendar.events') && !s.endsWith('.readonly')
       );
+      const userOrOrgBots = botIdentities.filter((b) => !b.ownerUserId || b.ownerUserId === userId);
       const preferredAssistantEmail =
         orgPolicy.assistantGroupEmail ||
-        botIdentities.find((b) => b.email && b.authStatus === 'VALID')?.email ||
-        botIdentities.find((b) => b.email)?.email;
+        userOrOrgBots.find((b) => b.email && b.authStatus === 'VALID')?.email ||
+        userOrOrgBots.find((b) => b.email)?.email;
 
       const enriched = events.map((evt) => {
         const decision = selectJoinIdentityPolicy({
@@ -208,7 +209,9 @@ export function createCalendarRouter(
           organizerSelf: Boolean(evt.organizer?.self),
           attendees: evt.attendees,
           employeeFirstName,
-          botIdentities,
+          ownerUserId: userId,
+          organizationId: orgId,
+          botIdentities: userOrOrgBots,
           workers,
           guestModeAllowed: isGuestModeAllowedForPolicy(orgPolicy),
           assistantGroupEmail: orgPolicy.assistantGroupEmail,

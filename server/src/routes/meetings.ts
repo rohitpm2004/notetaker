@@ -2,17 +2,90 @@ import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
+import { z } from 'zod';
 import { DatabaseService } from '../database.js';
 import { WhisperTranscriptionService } from '../transcription.js';
 import { DeepSeekSummarizerService } from '../deepseek.js';
 import { NativeMeetingBotService } from '../bot.js';
 import { WorkerManager } from '../services/workerManager.js';
+import { WorkerOrchestrator } from '../services/workerOrchestrator.js';
 import { MeetingScheduler } from '../services/scheduler.js';
 import { requireUserAuth, requireUserOrBotAuth } from '../services/security.js';
-import { CreateScheduledMeetingSchema, MeetingSession, MeetingSummary } from '../types.js';
-import { finalizeMeeting } from '../services/finalization.js';
+import {
+  CreateScheduledMeetingSchema,
+  MeetingBookmarkRecord,
+  MeetingSession,
+  MeetingSummary,
+  SpeakerIdentityState,
+  SpeakerMappingRecord,
+  SummaryTemplateType,
+} from '../types.js';
+import { finalizeMeeting, findBestLocalAudioForMeeting, isFinalizationInFlight } from '../services/finalization.js';
 import { InvalidStateTransitionError } from '../services/stateMachine.js';
 import { formatUserAssistantName, GENERIC_DEFAULT_BOT_NAME } from '../services/botIdentityPolicy.js';
+import {
+  applySpeakerMappingsToMeeting,
+  deriveSpeakerSummaries,
+  mergeSpeakersInMeeting,
+} from '../services/speakerIdentityService.js';
+import { buildPdfFilename, generateMeetingMinutesPdf } from '../services/pdfExportService.js';
+
+const SummaryTemplateSchema = z.enum([
+  'GENERAL',
+  'PROJECT_REVIEW',
+  'CLIENT_MEETING',
+  'PLANNING',
+  'INTERVIEW',
+  'WEEKLY_STATUS',
+]);
+
+const UpdateMeetingTitleSchema = z.object({
+  meetingTitle: z.string().trim().min(1).max(255),
+});
+
+const RetryBodySchema = z.object({
+  template: SummaryTemplateSchema.optional(),
+});
+
+const SpeakerPatchSchema = z.object({
+  canonicalName: z.string().trim().min(1).max(128),
+  participantId: z.string().trim().min(1).max(128).optional(),
+  identityState: z.enum(['IDENTIFIED', 'SUGGESTED', 'UNVERIFIED', 'UNKNOWN']).optional(),
+});
+
+const SpeakerMergeSchema = z.object({
+  sourceSpeakerId: z.string().trim().min(1).max(128),
+  targetSpeakerId: z.string().trim().min(1).max(128),
+});
+
+const UpdateActionItemSchema = z.object({
+  status: z.enum(['OPEN', 'IN_PROGRESS', 'COMPLETED']).optional(),
+  owner: z.string().trim().min(1).max(128).optional(),
+  deadline: z.string().trim().max(128).optional(),
+  priority: z.enum(['LOW', 'MEDIUM', 'HIGH']).optional(),
+});
+
+const CreateActionItemSchema = z.object({
+  task: z.string().trim().min(1).max(1000),
+  owner: z.string().trim().max(128).optional(),
+  deadline: z.string().trim().max(128).optional(),
+  priority: z.enum(['LOW', 'MEDIUM', 'HIGH']).optional(),
+  evidenceTimestamp: z.number().nonnegative().optional(),
+});
+
+const CreateBookmarkSchema = z.object({
+  timestampSec: z.number().min(0),
+  label: z.string().trim().min(1).max(255),
+  segmentIndex: z.number().int().min(0).optional(),
+});
+
+function parseBooleanQuery(value: unknown, defaultValue: boolean): boolean {
+  if (value === undefined) return defaultValue;
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+  return defaultValue;
+}
 
 async function getAuthorizedSession(
   db: DatabaseService,
@@ -22,6 +95,11 @@ async function getAuthorizedSession(
 ): Promise<{ authorized: boolean; session: MeetingSession | undefined }> {
   const session = await db.getSessionById(id);
   if (session && session.orgId !== req.auth!.orgId) {
+    res.status(404).json({ error: 'Meeting not found' });
+    return { authorized: false, session: undefined };
+  }
+  if (!session && req.auth?.orgId !== 'default-org') {
+    await db.getMeetingById(id);
     res.status(404).json({ error: 'Meeting not found' });
     return { authorized: false, session: undefined };
   }
@@ -37,6 +115,42 @@ function handleRouteError(res: Response, err: unknown): void {
   res.status(500).json({ error: message });
 }
 
+async function stopAssignedWorker(
+  db: DatabaseService,
+  session: MeetingSession | undefined,
+  meetingId: string
+): Promise<boolean> {
+  const inActiveBotPhase =
+    session?.state === 'WAITING_FOR_ADMISSION' ||
+    session?.state === 'ADMITTED' ||
+    session?.state === 'IN_MEETING' ||
+    session?.state === 'RECORDING';
+  if (!session?.workerId && !inActiveBotPhase) {
+    return false;
+  }
+
+  const workers = await db.getWorkers();
+  const worker = workers.find((w) => w.workerId === session?.workerId);
+  const workerUrl = worker?.endpointUrl || process.env.MEETING_BOT_URL || 'http://localhost:3001';
+
+  const stopRes = await fetch(`${workerUrl}/google/stop`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(process.env.BOT_SERVICE_KEY ? { 'x-sa-api-key': process.env.BOT_SERVICE_KEY } : {}),
+    },
+    body: JSON.stringify({ botId: meetingId }),
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => null);
+
+  if (!stopRes?.ok) return false;
+  const stopBody = (await stopRes.json().catch(() => null)) as { message?: string } | null;
+  if (stopBody?.message && /no active google meet bot found/i.test(stopBody.message)) {
+    return false;
+  }
+  return true;
+}
+
 export function createMeetingsRouter(
   db: DatabaseService,
   transcriptionService: WhisperTranscriptionService,
@@ -45,9 +159,27 @@ export function createMeetingsRouter(
   workerManager: WorkerManager,
   scheduler: MeetingScheduler,
   upload: multer.Multer,
-  recordingsDir: string
+  recordingsDir: string,
+  workerOrchestrator?: WorkerOrchestrator
 ): Router {
   const router = Router();
+  const releaseAssignedWorker = async (
+    workerId: string | undefined,
+    meetingId: string,
+    execStatus: 'COMPLETED' | 'FAILED' = 'COMPLETED',
+    reason?: string
+  ) => {
+    if (!workerId) {
+      await db.completeWorkerExecutionByMeeting(meetingId, execStatus, reason).catch(() => {});
+      return;
+    }
+    if (workerOrchestrator) {
+      await workerOrchestrator.releaseWorkerSlot(workerId, meetingId, execStatus, reason).catch(() => {});
+    } else {
+      await workerManager.releaseWorker(workerId, meetingId).catch(() => {});
+      await db.completeWorkerExecutionByMeeting(meetingId, execStatus, reason).catch(() => {});
+    }
+  };
 
   // Create scheduled or immediate meeting
   router.post('/', requireUserAuth, async (req: Request, res: Response) => {
@@ -111,6 +243,98 @@ export function createMeetingsRouter(
     res.json(meeting);
   });
 
+  // Update meeting title
+  router.patch('/:id', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized, session } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const parsed = UpdateMeetingTitleSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid meeting title payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const existing = await db.getMeetingById(id);
+      if (!existing || (!session && req.auth?.orgId !== 'default-org')) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      const updated = await db.updateMeetingTitle(id, parsed.data.meetingTitle);
+      if (!updated) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+      res.json({ success: true, meeting: updated });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Export meeting minutes as PDF
+  router.get('/:id/export/pdf', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized, session } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const meeting = await db.getMeetingById(id);
+      if (!meeting || (!session && req.auth?.orgId !== 'default-org')) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      const mode = req.query.mode === 'summary' ? 'summary' : 'full';
+      const includeSpeakers = parseBooleanQuery(req.query.includeSpeakers, true);
+      const includeActions = parseBooleanQuery(req.query.includeActions, true);
+      const includeTranscript = parseBooleanQuery(req.query.includeTranscript, false);
+
+      const [rawSegments, rawParticipants, rawMappings, rawBookmarks] = await Promise.all([
+        db.getTranscriptSegments(id),
+        db.getParticipants(id),
+        db.getSpeakerMappings(id),
+        db.getBookmarks(id),
+      ]);
+
+      const segments = rawSegments.length > 0 ? rawSegments : meeting.transcriptSegments || [];
+      const participants = rawParticipants.length > 0 ? rawParticipants : meeting.participants || [];
+      const speakerMappings = rawMappings.length > 0 ? rawMappings : meeting.speakerMappings || [];
+      const bookmarks = rawBookmarks.length > 0 ? rawBookmarks : meeting.bookmarks || [];
+
+      const consistent =
+        speakerMappings.length > 0
+          ? applySpeakerMappingsToMeeting(meeting, segments, speakerMappings)
+          : { meeting, segments };
+
+      const pdfBuffer = await generateMeetingMinutesPdf(
+        {
+          meeting: consistent.meeting,
+          segments: consistent.segments,
+          participants,
+          speakerMappings,
+          bookmarks,
+        },
+        {
+          mode,
+          includeSpeakers,
+          includeActions,
+          includeTranscript,
+        }
+      );
+
+      const filename = buildPdfFilename(consistent.meeting.meetingTitle, consistent.meeting.createdAt);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).send(pdfBuffer);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'PDF generation failed';
+      res.status(500).json({ error: 'Failed to export meeting minutes PDF', details: message });
+    }
+  });
+
   // Dispatch immediately
   router.post('/:id/dispatch-now', requireUserAuth, async (req: Request, res: Response) => {
     try {
@@ -151,7 +375,11 @@ export function createMeetingsRouter(
         return;
       }
       await db.cancelPendingJobsForMeeting(id);
+      await stopAssignedWorker(db, session, id);
+      await botService.closeBot(id).catch(() => '');
       const updated = await db.transitionMeetingState(id, 'CANCELLED', 'USER_CANCELLED', 'control-plane');
+      await releaseAssignedWorker(session.workerId, id, 'FAILED', 'USER_CANCELLED');
+      await db.releaseBotIdentityLeaseBySession(id);
       res.json({ message: 'Meeting cancelled', session: updated });
     } catch (err) {
       handleRouteError(res, err);
@@ -162,20 +390,54 @@ export function createMeetingsRouter(
   router.post('/:id/retry', requireUserAuth, async (req: Request, res: Response) => {
     try {
       const id = String(req.params.id);
+      const { authorized, session } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const bodyParsed = RetryBodySchema.safeParse(req.body ?? {});
+      if (!bodyParsed.success) {
+        res.status(400).json({ error: 'Invalid retry request', details: bodyParsed.error.flatten() });
+        return;
+      }
+      const summaryTemplate: SummaryTemplateType | undefined = bodyParsed.data.template;
+
       const meeting = await db.getMeetingById(id);
-      const session = await db.getSessionById(id, req.auth?.orgId);
-      if (!meeting || !session) {
+      if (!meeting) {
         res.status(404).json({ error: 'Meeting not found' });
         return;
       }
 
-      if (meeting.rawTranscript && meeting.rawTranscript.length > 30) {
+      if (isFinalizationInFlight(id)) {
+        res.status(202).json({ message: 'Finalization already in progress', meeting });
+        return;
+      }
+
+      const savedAudio = await findBestLocalAudioForMeeting(db, recordingsDir, id);
+      const existingSegments = await db.getTranscriptSegments(id);
+      const capFile = path.join(recordingsDir, `${id}_captions.txt`);
+      const hasCaptions = fs.existsSync(capFile) && fs.statSync(capFile).size > 20;
+      const hasTranscript = Boolean(meeting.rawTranscript && meeting.rawTranscript.trim().length > 30);
+      const hasExistingTranscript = hasTranscript || existingSegments.length > 0;
+
+      if (hasExistingTranscript || savedAudio || hasCaptions) {
+        const webmPath = path.join(recordingsDir, `${id}.webm`);
+        const mp3Path = path.join(recordingsDir, `${id}_audio.mp3`);
         const result = await finalizeMeeting(db, transcriptionService, summarizer, {
           meetingId: id,
           sourceComponent: 'manual-retry',
+          audioFilePath: savedAudio,
+          audioUrl: fs.existsSync(mp3Path) ? `/api/media/recordings/${id}_audio.mp3` : meeting.audioUrl,
+          videoUrl: fs.existsSync(webmPath) ? `/api/media/recordings/${id}.webm` : meeting.videoUrl,
           providedTranscript: meeting.rawTranscript,
+          summaryTemplate,
+          preserveExistingTranscript: hasExistingTranscript,
         });
-        res.json({ message: 'Retried intelligence generation', ...result });
+        await releaseAssignedWorker(session?.workerId, id, 'COMPLETED');
+        res.json({ message: 'Meeting re-summarized successfully', meeting: result.meeting || (await db.getMeetingById(id)) });
+        return;
+      }
+
+      if (!session) {
+        res.status(404).json({ error: 'Meeting not found' });
         return;
       }
 
@@ -207,6 +469,307 @@ export function createMeetingsRouter(
     const { authorized } = await getAuthorizedSession(db, id, req, res);
     if (!authorized) return;
     res.json({ participants: await db.getParticipants(id) });
+  });
+
+  // Speakers & Canonical Identity Mapping
+  router.get('/:id/speakers', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const meeting = await db.getMeetingById(id);
+      if (!meeting) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      const [segments, mappings, participants] = await Promise.all([
+        db.getTranscriptSegments(id),
+        db.getSpeakerMappings(id),
+        db.getParticipants(id),
+      ]);
+      const resolvedSegments = segments.length > 0 ? segments : meeting.transcriptSegments || [];
+      const resolvedMappings = mappings.length > 0 ? mappings : meeting.speakerMappings || [];
+      const resolvedParticipants = participants.length > 0 ? participants : meeting.participants || [];
+      const speakers = deriveSpeakerSummaries(meeting, resolvedSegments, resolvedMappings);
+
+      res.json({ speakers, mappings: resolvedMappings, participants: resolvedParticipants });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.patch('/:id/speakers/:speakerId', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const speakerId = String(req.params.speakerId).trim();
+      if (!speakerId) {
+        res.status(400).json({ error: 'speakerId is required' });
+        return;
+      }
+
+      const parsed = SpeakerPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid speaker mapping payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const meeting = await db.getMeetingById(id);
+      if (!meeting) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      const [segments, existingMappings] = await Promise.all([
+        db.getTranscriptSegments(id),
+        db.getSpeakerMappings(id),
+      ]);
+      const resolvedSegments = segments.length > 0 ? segments : meeting.transcriptSegments || [];
+      const resolvedMappings = (existingMappings.length > 0 ? existingMappings : meeting.speakerMappings || []).map(
+        (m) => ({ ...m })
+      );
+
+      const now = new Date().toISOString();
+      const identityState: SpeakerIdentityState = parsed.data.identityState || 'IDENTIFIED';
+      const idx = resolvedMappings.findIndex((m) => m.speakerId === speakerId);
+
+      if (idx >= 0) {
+        resolvedMappings[idx] = {
+          ...resolvedMappings[idx],
+          canonicalName: parsed.data.canonicalName,
+          participantId: parsed.data.participantId ?? resolvedMappings[idx].participantId,
+          identityState,
+          confidence: identityState === 'IDENTIFIED' ? 1 : resolvedMappings[idx].confidence,
+          evidenceSource: 'MANUAL_MAPPING',
+          verifiedBy: req.auth?.userId,
+          updatedAt: now,
+        };
+      } else {
+        const created: SpeakerMappingRecord = {
+          id: `${id}_${speakerId}`.slice(0, 128),
+          meetingId: id,
+          speakerId,
+          canonicalName: parsed.data.canonicalName,
+          participantId: parsed.data.participantId,
+          identityState,
+          confidence: identityState === 'IDENTIFIED' ? 1 : 0.75,
+          evidenceSource: 'MANUAL_MAPPING',
+          verifiedBy: req.auth?.userId,
+          updatedAt: now,
+        };
+        resolvedMappings.push(created);
+      }
+
+      const applied = applySpeakerMappingsToMeeting(meeting, resolvedSegments, resolvedMappings);
+      const savedMappings = await db.replaceSpeakerMappings(id, resolvedMappings);
+      await db.saveTranscriptSegments(id, applied.segments);
+      await db.saveMeeting(applied.meeting);
+      await db.syncActionItemsFromSummary(id, applied.meeting.structuredSummary);
+
+      const speakers = deriveSpeakerSummaries(applied.meeting, applied.segments, savedMappings);
+      res.json({
+        success: true,
+        meeting: applied.meeting,
+        segments: applied.segments,
+        speakers,
+        mappings: savedMappings,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/:id/speakers/merge', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const parsed = SpeakerMergeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid speaker merge payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const meeting = await db.getMeetingById(id);
+      if (!meeting) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      const [segments, existingMappings] = await Promise.all([
+        db.getTranscriptSegments(id),
+        db.getSpeakerMappings(id),
+      ]);
+      const resolvedSegments = segments.length > 0 ? segments : meeting.transcriptSegments || [];
+      const resolvedMappings = existingMappings.length > 0 ? existingMappings : meeting.speakerMappings || [];
+
+      let merged;
+      try {
+        merged = mergeSpeakersInMeeting(
+          meeting,
+          resolvedSegments,
+          resolvedMappings,
+          parsed.data.sourceSpeakerId,
+          parsed.data.targetSpeakerId,
+          req.auth?.userId
+        );
+      } catch (err: any) {
+        res.status(400).json({ error: err?.message || 'Unable to merge speakers' });
+        return;
+      }
+
+      const savedMappings = await db.replaceSpeakerMappings(id, merged.mappings);
+      await db.saveTranscriptSegments(id, merged.segments);
+      await db.saveMeeting(merged.meeting);
+      await db.syncActionItemsFromSummary(id, merged.meeting.structuredSummary);
+
+      const speakers = deriveSpeakerSummaries(merged.meeting, merged.segments, savedMappings);
+      res.json({
+        success: true,
+        meeting: merged.meeting,
+        segments: merged.segments,
+        speakers,
+        mappings: savedMappings,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Action Items
+  router.patch('/:id/action-items/:itemId', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const parsed = UpdateActionItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid action item update payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const updatedMeeting = await db.updateActionItemStatus(id, String(req.params.itemId), parsed.data);
+      if (!updatedMeeting) {
+        res.status(404).json({ error: 'Action item or meeting not found' });
+        return;
+      }
+
+      res.json({
+        success: true,
+        meeting: updatedMeeting,
+        actionItems: updatedMeeting.structuredSummary?.actionItems || [],
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/:id/action-items', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const parsed = CreateActionItemSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid action item payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const updatedMeeting = await db.addActionItem(id, parsed.data);
+      if (!updatedMeeting) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      res.status(201).json({
+        success: true,
+        meeting: updatedMeeting,
+        actionItems: updatedMeeting.structuredSummary?.actionItems || [],
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Bookmarks
+  router.get('/:id/bookmarks', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const meeting = await db.getMeetingById(id);
+      if (!meeting) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      const bookmarks = await db.getBookmarks(id);
+      res.json({ success: true, bookmarks });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.post('/:id/bookmarks', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const parsed = CreateBookmarkSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid bookmark payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const meeting = await db.getMeetingById(id);
+      if (!meeting) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      const bookmark: MeetingBookmarkRecord = {
+        id: `bm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        meetingId: id,
+        timestampSec: parsed.data.timestampSec,
+        label: parsed.data.label,
+        segmentIndex: parsed.data.segmentIndex,
+        createdBy: req.auth?.userId,
+        createdAt: new Date().toISOString(),
+      };
+      const bookmarks = await db.addBookmark(bookmark);
+      res.status(201).json({ success: true, bookmark, bookmarks });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  router.delete('/:id/bookmarks/:bookmarkId', requireUserAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) return;
+
+      const meeting = await db.getMeetingById(id);
+      if (!meeting) {
+        res.status(404).json({ error: 'Meeting not found' });
+        return;
+      }
+
+      const bookmarkId = String(req.params.bookmarkId);
+      const bookmarks = await db.deleteBookmark(id, bookmarkId);
+      res.json({ success: true, bookmarks });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
   });
 
   // Transcript & Segments
@@ -253,7 +816,11 @@ export function createMeetingsRouter(
       return;
     }
 
-    res.json({ success: true, segment: updated });
+    const [meeting, segments] = await Promise.all([
+      db.getMeetingById(id),
+      db.getTranscriptSegments(id),
+    ]);
+    res.json({ success: true, segment: updated, meeting, segments });
   });
 
   // Artifacts & Manifest
@@ -316,13 +883,34 @@ export function createMeetingsRouter(
     if (meetingUrl === 'Local Audio File') {
       const id = `meet_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
       const now = new Date().toISOString();
+      const title = meetingTitle || 'Uploaded Audio Meeting';
+      await db.createScheduledMeeting({
+        id,
+        orgId: req.auth!.orgId,
+        createdBy: req.auth!.userId,
+        meetingTitle: title,
+        provider: 'GOOGLE_MEET',
+        meetingUrl: 'https://meet.google.com/local-audio-upload',
+        scheduledAt: now,
+        originalTimezone: timezone || 'UTC',
+        state: 'PROCESSING',
+        fencingToken: 1,
+        maxDurationMinutes: 480,
+        emptyGraceSeconds: 300,
+        botDisplayName: botName || 'Sampark Saathi AI Meeting Assistant',
+        botEmail: botEmail || undefined,
+        captureSource: 'BOT',
+        recordingPreferences: { recordVideo: false, recordAudio: true, captureSlides: false },
+        createdAt: now,
+        updatedAt: now,
+      });
       const record: MeetingSummary = {
         id,
-        meetingTitle: meetingTitle || 'Uploaded Audio Meeting',
+        meetingTitle: title,
         meetingUrl: 'https://meet.google.com/local-audio-upload',
         platform: 'GOOGLE_MEET',
         status: 'PENDING',
-        lifecycleState: 'QUEUED',
+        lifecycleState: 'PROCESSING',
         rawTranscript: '',
         captureSource: 'BOT',
         botEmail: botEmail || undefined,
@@ -363,6 +951,15 @@ export function createMeetingsRouter(
   router.post('/:id/audio', requireUserOrBotAuth, upload.single('audio'), async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const file = req.file;
+    if (req.auth?.userId !== 'bot-service') {
+      const { authorized } = await getAuthorizedSession(db, id, req, res);
+      if (!authorized) {
+        if (file?.path && fs.existsSync(file.path)) {
+          fs.unlinkSync(file.path);
+        }
+        return;
+      }
+    }
     if (!file) {
       res.status(400).json({ error: 'Audio file is required' });
       return;
@@ -370,6 +967,9 @@ export function createMeetingsRouter(
 
     const existing = await db.getMeetingById(id);
     if (!existing) {
+      if (file.path && fs.existsSync(file.path)) {
+        fs.unlinkSync(file.path);
+      }
       res.status(404).json({ error: 'Meeting not found' });
       return;
     }
@@ -388,6 +988,9 @@ export function createMeetingsRouter(
         res.status(202).json({ message: 'Meeting is already processing or completed', meeting: await db.getMeetingById(id) });
         return;
       }
+      const session = await db.getSessionById(id);
+      await releaseAssignedWorker(session?.workerId, id, 'COMPLETED');
+      await db.releaseBotIdentityLeaseBySession(id).catch(() => {});
       res.json({ message: 'Audio transcribed & summarized successfully', meeting: result.meeting });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -405,60 +1008,50 @@ export function createMeetingsRouter(
       return;
     }
 
-    const workers = await db.getWorkers();
-    const worker = workers.find((w) => w.workerId === session?.workerId);
-    const workerUrl = worker?.endpointUrl || process.env.MEETING_BOT_URL || 'http://localhost:3001';
-
-    const stopRes = await fetch(`${workerUrl}/google/stop`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(process.env.BOT_SERVICE_KEY ? { 'x-sa-api-key': process.env.BOT_SERVICE_KEY } : {}),
-      },
-      body: JSON.stringify({ botId: id }),
-    }).catch(() => null);
-
+    const workerStopped = await stopAssignedWorker(db, session, id);
     const botCaptions = await botService.closeBot(id);
 
-    const possibleAudioPaths = [
-      path.resolve(process.cwd(), '..', 'bot-engine', 'assets', 'recordings', `${id}_audio.mp3`),
-      path.resolve(process.cwd(), '..', 'bot-engine', 'assets', 'recordings', `${id}.webm`),
-      path.resolve(process.cwd(), 'uploads', `${id}.mp3`),
-      path.resolve(process.cwd(), 'uploads', `${id}.webm`),
-    ];
-
-    // Wait for worker PulseAudio/WebM muxing + /audio upload (up to 45s when active worker acknowledged stop)
-    const maxAttempts = stopRes?.ok ? 90 : 16;
+    // Wait for active worker upload OR an in-flight background finalization (skipping wait when orphaned)
+    const maxAttempts = workerStopped || isFinalizationInFlight(id) ? 240 : 4;
     let diskAudioFile: string | undefined;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const currentSession = await db.getSessionById(id);
       if (currentSession?.state === 'COMPLETED') {
         const completedMeeting = await db.getMeetingById(id);
         if (completedMeeting) {
-          res.json({ message: 'Meeting finalized from worker upload', meeting: completedMeeting });
+          await releaseAssignedWorker(session?.workerId, id, 'COMPLETED');
+          await db.releaseBotIdentityLeaseBySession(id).catch(() => {});
+          res.json({ message: 'Meeting ended and summarized successfully', meeting: completedMeeting });
           return;
         }
       }
-      for (const p of possibleAudioPaths) {
-        if (fs.existsSync(p) && fs.statSync(p).size > 1000) {
-          diskAudioFile = p;
-          break;
-        }
-      }
-      if (diskAudioFile) break;
+
+      diskAudioFile = await findBestLocalAudioForMeeting(db, recordingsDir, id);
+      const inFlight = isFinalizationInFlight(id);
+      if (!workerStopped && !inFlight) break;
+      if (diskAudioFile && currentSession?.state !== 'PROCESSING' && !inFlight) break;
       await new Promise((r) => setTimeout(r, 500));
+    }
+
+    if (!diskAudioFile) {
+      diskAudioFile = await findBestLocalAudioForMeeting(db, recordingsDir, id);
     }
 
     const webmPath = path.join(recordingsDir, `${id}.webm`);
     const mp3Path = path.join(recordingsDir, `${id}_audio.mp3`);
+    const resolvedAudioUrl = fs.existsSync(mp3Path)
+      ? `/api/media/recordings/${id}_audio.mp3`
+      : diskAudioFile && diskAudioFile.includes(`${path.sep}uploads${path.sep}`)
+        ? `/api/media/uploads/${path.basename(diskAudioFile)}`
+        : existing.audioUrl;
 
     try {
       const result = await finalizeMeeting(db, transcriptionService, summarizer, {
         meetingId: id,
         sourceComponent: 'manual-end',
         audioFilePath: diskAudioFile,
-        audioUrl: fs.existsSync(mp3Path) ? `/api/media/recordings/${id}_audio.mp3` : undefined,
-        videoUrl: fs.existsSync(webmPath) ? `/api/media/recordings/${id}.webm` : undefined,
+        audioUrl: resolvedAudioUrl,
+        videoUrl: fs.existsSync(webmPath) ? `/api/media/recordings/${id}.webm` : existing.videoUrl,
         providedTranscript: req.body?.transcript || botCaptions || existing.rawTranscript,
       });
 
@@ -467,9 +1060,7 @@ export function createMeetingsRouter(
         return;
       }
 
-      if (session?.workerId) {
-        await workerManager.releaseWorker(session.workerId, id);
-      }
+      await releaseAssignedWorker(session?.workerId, id, 'COMPLETED');
       await db.releaseBotIdentityLeaseBySession(id);
 
       res.json({ message: 'Meeting ended and summarized successfully', meeting: result.meeting });

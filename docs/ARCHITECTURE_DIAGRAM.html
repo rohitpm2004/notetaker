@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sampark Saathi Intelligence — Full System Architecture Diagram</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #121a2e;
+      --surface-2: #18233d;
+      --border: #263559;
+      --text: #e6ecf8;
+      --muted: #98a8cc;
+      --blue: #3b82f6;
+      --purple: #8b5cf6;
+      --purple-bg: rgba(139, 92, 246, 0.14);
+      --emerald: #10b981;
+      --rose: #f43f5e;
+      --amber: #f59e0b;
+      --cyan: #06b6d4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .container {
+      max-width: 1460px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 500;
+    }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      cursor: pointer;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); border-color: #41598f; }
+    .tab-btn.active {
+      background: var(--purple-bg);
+      color: #ddd6fe;
+      border-color: var(--purple);
+    }
+    .panel {
+      display: none;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+    }
+    .panel.active { display: block; }
+    .diagram-scroll {
+      width: 100%;
+      overflow-x: auto;
+      padding-bottom: 6px;
+    }
+    svg { display: block; max-width: none; height: auto; }
+    .svg-title { font-size: 13px; font-weight: 700; fill: #e6ecf8; }
+    .svg-sub { font-size: 11px; fill: #98a8cc; }
+    .svg-label { font-size: 11px; font-weight: 600; fill: #cbd5e1; }
+    .svg-zone { font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+    .detail-box {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+      align-items: center;
+    }
+    .detail-box strong { color: #fff; font-size: 13px; }
+    .detail-box span { color: var(--muted); font-size: 12px; }
+    .node { cursor: pointer; transition: opacity 0.15s ease; }
+    .node:hover rect.box { stroke-width: 2.5; filter: brightness(1.12); }
+    .grid-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card ul {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    .card li { margin-bottom: 5px; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      background: rgba(15, 23, 42, 0.7);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #c7d2fe;
+    }
+    a { color: #93c5fd; text-decoration: underline; }
+    @media print {
+      body { background: #fff; color: #0f172a; }
+      .tabs { display: none; }
+      .panel { display: block !important; page-break-inside: avoid; margin-bottom: 20px; border-color: #cbd5e1; }
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>Sampark Saathi Intelligence — Complete System Architecture</h1>
+      <p class="subtitle">Multi-Tenant Autonomous Meeting Assistant (Google Meet · MS Teams · Zoom) · Click any node in the diagrams to inspect module details</p>
+    </div>
+    <div class="legend">
+      <span class="pill"><i class="dot" style="background:var(--blue)"></i>Client UI</span>
+      <span class="pill"><i class="dot" style="background:var(--purple)"></i>Control Plane &amp; Orchestrator</span>
+      <span class="pill"><i class="dot" style="background:var(--emerald)"></i>Bot Fleet &amp; Capture Sandbox</span>
+      <span class="pill"><i class="dot" style="background:var(--amber)"></i>External AI, Auth &amp; Cloud Providers</span>
+      <span class="pill"><i class="dot" style="background:var(--rose)"></i>Security &amp; Quota Guards</span>
+      <span class="pill"><i class="dot" style="background:var(--cyan)"></i>PostgreSQL Data Layer</span>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab-btn active" onclick="showTab('system', this)">1. Full System Architecture</button>
+    <button class="tab-btn" onclick="showTab('pipeline', this)">2. End-to-End Call &amp; AI Flow</button>
+    <button class="tab-btn" onclick="showTab('database', this)">3. PostgreSQL Schema (25 Tables)</button>
+    <button class="tab-btn" onclick="showTab('scaling', this)">4. Elastic Worker Modes (Pool / Docker / ECS)</button>
+  </div>
+
+  <!-- TAB 1: FULL SYSTEM ARCHITECTURE -->
+  <section id="tab-system" class="panel active">
+    <div class="diagram-scroll">
+      <svg width="1400" height="860" viewBox="0 0 1400 860" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c93c4"/>
+          </marker>
+          <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+          </marker>
+          <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+          </marker>
+          <marker id="arrow-rose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e"/>
+          </marker>
+          <marker id="arrow-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#06b6d4"/>
+          </marker>
+        </defs>
+
+        <!-- ZONE 1: CLIENT UI -->
+        <rect x="20" y="16" width="1360" height="122" rx="12" fill="rgba(59,130,246,0.06)" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="6 4"/>
+        <text x="36" y="38" class="svg-zone" fill="#60a5fa">Client Layer — client/ (React 18 · TypeScript · Vite 6 · Tailwind CSS · :3000)</text>
+
+        <g class="node" onclick="inspect('GoogleLoginScreen + ss_session cookie', 'client/src/views/GoogleLoginScreen.tsx -> GET /api/auth/google/login &amp; /api/auth/me')">
+          <rect class="box" x="36" y="52" width="220" height="72" rx="8" fill="#172554" stroke="#3b82f6" stroke-width="1.5"/>
+          <text x="50" y="75" class="svg-title">Auth &amp; Session Gate</text>
+          <text x="50" y="93" class="svg-sub">GoogleLoginScreen.tsx</text>
+          <text x="50" y="109" class="svg-sub">OAuth Login · Admin/Member</text>
+        </g>
+
+        <g class="node" onclick="inspect('Workspace Views (All 9 Tabs)', 'client/src/views/: OverviewTab, LiveMonitorTab, MeetingsTab, CalendarTab, IntelligenceTab (Summary/Transcript/Recording), ActionItemsTab, OperationsTab (Admin), MyBotsTab, SettingsTab')">
+          <rect class="box" x="276" y="52" width="510" height="72" rx="8" fill="#172554" stroke="#3b82f6" stroke-width="1.5"/>
+          <text x="292" y="75" class="svg-title">Core Workspace Views (9 Tabs)</text>
+          <text x="292" y="93" class="svg-sub">Overview · Live Monitor · Meetings · Calendar Sync · Intelligence · Action Items</text>
+          <text x="292" y="109" class="svg-sub">My Bots · Operations (Admin) · Admin &amp; Bots (SettingsTab: policy + webhook DLQ replay)</text>
+        </g>
+
+        <g class="node" onclick="inspect('Live SSE Client', 'Subscribes to GET /api/events (Server-Sent Events) with Last-Event-ID replay for instant live updates')">
+          <rect class="box" x="806" y="52" width="268" height="72" rx="8" fill="#172554" stroke="#3b82f6" stroke-width="1.5"/>
+          <text x="822" y="75" class="svg-title">Real-Time EventSource (SSE)</text>
+          <text x="822" y="93" class="svg-sub">Live status, admission wait, alerts</text>
+          <text x="822" y="109" class="svg-sub">Auto-reconnect + ring-buffer replay</text>
+        </g>
+
+        <g class="node" onclick="inspect('Authenticated Media &amp; PDF Exports', 'Streams /api/media/recordings, /api/media/uploads (org-scoped) and GET /api/meetings/:id/export/pdf')">
+          <rect class="box" x="1094" y="52" width="270" height="72" rx="8" fill="#172554" stroke="#3b82f6" stroke-width="1.5"/>
+          <text x="1110" y="75" class="svg-title">Media Player &amp; PDF Export</text>
+          <text x="1110" y="93" class="svg-sub">HTTP Range Audio/Video playback</text>
+          <text x="1110" y="109" class="svg-sub">Devanagari + UTF-8 PDF export</text>
+        </g>
+
+        <!-- ZONE 2: CONTROL PLANE -->
+        <rect x="20" y="176" width="862" height="390" rx="12" fill="rgba(139,92,246,0.06)" stroke="#7c3aed" stroke-width="1.5"/>
+        <text x="52" y="198" class="svg-zone" fill="#a78bfa">Control Plane — server/ (Node.js · TypeScript · Express 4.21 · Zod · :5000)</text>
+
+        <!-- Security Middleware Bar (width 814: x=52..866) -->
+        <g class="node" onclick="inspect('Security &amp; Auth Layer', 'server/src/services/security.ts + cryptoService.ts: requireUserAuth, createMediaOrgGuard, verifyWebhookSignature (x-sa-api-key + HMAC-SHA256), AES-256-GCM encryption')">
+          <rect class="box" x="52" y="210" width="814" height="46" rx="8" fill="#4c0519" stroke="#f43f5e" stroke-width="1.5"/>
+          <text x="66" y="230" class="svg-title">Security: requireUserAuth · createMediaOrgGuard · verifyWebhookSignature · AES-256-GCM</text>
+          <text x="66" y="246" class="svg-sub">Employee OAuth tokens (OAUTH_TOKEN_ENCRYPTION_KEY) stay isolated from bot storageState cookies (BOT_SESSION_ENCRYPTION_KEY)</text>
+        </g>
+
+        <!-- Control Plane 3 Middle Columns: x=52..302, x=320..582, x=600..866 -->
+        <g class="node" onclick="inspect('Modular Express Routers', 'server/src/routes/: health.ts (/api/health, /api/workers/*), auth.ts, calendar.ts, meetings.ts, bot.ts, admin.ts, config.ts, webhooks.ts (/api/webhooks + legacy / routes), events.ts (/api/events)')">
+          <rect class="box" x="52" y="272" width="250" height="132" rx="8" fill="#2e1065" stroke="#8b5cf6" stroke-width="1.5"/>
+          <text x="66" y="294" class="svg-title">Express REST + SSE Routers</text>
+          <text x="66" y="313" class="svg-sub">/api/health · /api/workers/*</text>
+          <text x="66" y="329" class="svg-sub">/api/auth · /api/calendar · /api/bot</text>
+          <text x="66" y="345" class="svg-sub">/api/meetings · /api/admin · /api/config</text>
+          <text x="66" y="361" class="svg-sub">/api/webhooks + legacy / webhook aliases</text>
+          <text x="66" y="377" class="svg-sub">/api/events (MeetingEventBus 500-ring)</text>
+          <text x="66" y="393" class="svg-sub">/api/media/* (org-guarded streaming)</text>
+        </g>
+
+        <g class="node" onclick="inspect('Calendar, Scheduler &amp; Identity Policy', 'CalendarSyncService (60s syncToken), CalendarAutoDispatcher (30s scan), MeetingScheduler (5s loop + 90s prewarm), selectJoinIdentityPolicy (botIdentityPolicy.ts: AUTHENTICATED_FIRST / GUEST_FIRST / GUEST_ONLY / AUTHENTICATED_ONLY), BotIdentityManager (leases)')">
+          <rect class="box" x="320" y="272" width="262" height="132" rx="8" fill="#2e1065" stroke="#8b5cf6" stroke-width="1.5"/>
+          <text x="334" y="294" class="svg-title">Calendar, Scheduler &amp; Policy</text>
+          <text x="334" y="313" class="svg-sub">CalendarSyncService (60s incremental)</text>
+          <text x="334" y="329" class="svg-sub">CalendarAutoDispatcher (30s auto-book)</text>
+          <text x="334" y="345" class="svg-sub">MeetingScheduler (5s tick + 90s prewarm)</text>
+          <text x="334" y="361" class="svg-sub">botIdentityPolicy.ts (strategy selection)</text>
+          <text x="334" y="377" class="svg-sub">BotIdentityManager (exclusive leases)</text>
+          <text x="334" y="393" class="svg-sub">org_policies + stateMachine.ts guards</text>
+        </g>
+
+        <g class="node" onclick="inspect('ProviderRegistry &amp; Elastic Orchestrator', 'ProviderRegistry.ts routes across SELF_HOSTED (ExistingSelfHostedBotProvider + NativeMeetingBotService fallback in bot.ts), RECALL (RecallMeetingProvider), and GOOGLE_MEET_NATIVE (Google Meet REST v2). WorkerManager &amp; WorkerOrchestrator handle pool/docker/ecs scaling.')">
+          <rect class="box" x="600" y="272" width="266" height="132" rx="8" fill="#2e1065" stroke="#8b5cf6" stroke-width="1.5"/>
+          <text x="614" y="294" class="svg-title">Providers &amp; Orchestrator</text>
+          <text x="614" y="313" class="svg-sub">ProviderRegistry: SELF_HOSTED / RECALL</text>
+          <text x="614" y="329" class="svg-sub">  + GOOGLE_MEET_NATIVE + bot.ts fallback</text>
+          <text x="614" y="345" class="svg-sub">WorkerManager (fencingToken lock)</text>
+          <text x="614" y="361" class="svg-sub">Orchestrator: pool | docker (OOM guard)</text>
+          <text x="614" y="377" class="svg-sub">Orchestrator: ecs (SigV4 RunTask/StopTask)</text>
+          <text x="614" y="393" class="svg-sub">Idle reclaim (WORKER_IDLE_TIMEOUT)</text>
+        </g>
+
+        <!-- Post-Call AI Pipeline (y=432..546, clean 28px internal gutter above) -->
+        <g class="node" onclick="inspect('AI Finalization &amp; Intelligence Pipeline', 'finalization.ts + transcription.ts + speakerIdentityService.ts + deepseek.ts: ffmpeg 16kHz MP3 (&gt;18 MB 600s chunks) -&gt; Groq whisper-large-v3-turbo -&gt; caption speaker alignment -&gt; DeepSeek deepseek-chat JSON + Zod validation')">
+          <rect class="box" x="52" y="432" width="814" height="114" rx="8" fill="#1e1b4b" stroke="#6366f1" stroke-width="1.5"/>
+          <text x="66" y="456" class="svg-title">Post-Call AI Pipeline (finalization.ts · reconcileInterruptedProcessingMeetings)</text>
+          <text x="66" y="476" class="svg-sub">1. Claim lock + audio SHA-256 artifact + ffmpeg volumedetect (audioQualityService.ts) + manifestService.ts</text>
+          <text x="66" y="495" class="svg-sub">2. ffmpeg-static (16 kHz mono 64k MP3, 600s chunk split &gt;18 MB) -&gt; Groq whisper-large-v3-turbo + silence hallucination guard</text>
+          <text x="66" y="514" class="svg-sub">3. AcousticTurnTakingDiarizer + _captions.txt speaker mapping -&gt; DeepSeek deepseek-chat (two-stage &gt;24k chars) -&gt; Zod schema</text>
+          <text x="66" y="533" class="svg-sub">4. Save PostgreSQL + emit SSE INTELLIGENCE_READY + pdfExportService.ts export</text>
+        </g>
+
+        <!-- ZONE 3: DATA & EXTERNAL SERVICES (RIGHT COLUMN x=930..1380) -->
+        <rect x="930" y="176" width="450" height="390" rx="12" fill="rgba(245,158,11,0.05)" stroke="#d97706" stroke-width="1.5"/>
+        <text x="946" y="198" class="svg-zone" fill="#fbbf24">Data Layer &amp; External Cloud Services</text>
+
+        <g class="node" onclick="inspect('PostgreSQL Database (pg)', 'server/src/database.ts + migrations/001..010: 25 relational tables + JSONB payloads; non-PG fallback uses in-memory Maps plus local_meetings_db.json for MeetingSummary[]')">
+          <rect class="box" x="946" y="210" width="418" height="106" rx="8" fill="#083344" stroke="#06b6d4" stroke-width="1.8"/>
+          <text x="962" y="232" class="svg-title">PostgreSQL (pg · Migrations 001–010)</text>
+          <text x="962" y="250" class="svg-sub">25 Tables: meeting_sessions, meeting_workers, worker_executions,</text>
+          <text x="962" y="266" class="svg-sub">bot_identities, bot_identity_leases, org_policies, calendar_*,</text>
+          <text x="962" y="282" class="svg-sub">transcript_segments, meeting_summaries, meeting_action_items</text>
+          <text x="962" y="300" class="svg-sub">Dev fallback: in-memory Maps + local_meetings_db.json (summaries)</text>
+        </g>
+
+        <g class="node" onclick="inspect('Google APIs', 'OAuth 2.0 Identity, Google Calendar v3 syncToken sync, NativeGoogleMeetArtifactProvider (Meet v2), Google Meet rooms')">
+          <rect class="box" x="946" y="334" width="200" height="88" rx="8" fill="#451a03" stroke="#f59e0b" stroke-width="1.5"/>
+          <text x="960" y="356" class="svg-title">Google APIs</text>
+          <text x="960" y="374" class="svg-sub">OAuth 2.0 · Calendar v3</text>
+          <text x="960" y="390" class="svg-sub">Google Meet REST v2</text>
+          <text x="960" y="406" class="svg-sub">Meet Target Rooms</text>
+        </g>
+
+        <g class="node" onclick="inspect('External AI APIs', 'OpenAI SDK targeting Groq (whisper-large-v3-turbo STT) &amp; DeepSeek (deepseek-chat JSON extraction)')">
+          <rect class="box" x="1162" y="334" width="202" height="88" rx="8" fill="#451a03" stroke="#f59e0b" stroke-width="1.5"/>
+          <text x="1176" y="356" class="svg-title">Groq &amp; DeepSeek AI</text>
+          <text x="1176" y="374" class="svg-sub">Groq: whisper-large-v3-turbo</text>
+          <text x="1176" y="390" class="svg-sub">DeepSeek: deepseek-chat</text>
+          <text x="1176" y="406" class="svg-sub">Structured JSON + Zod</text>
+        </g>
+
+        <g class="node" onclick="inspect('AWS Cloud, Recall.ai &amp; Storage', 'Amazon ECR + ECS Fargate (2048 CPU / 4096 MB) + Secrets Manager, Recall.ai cloud bot API (Svix webhooks), S3 / Azure Blob / local recordings')">
+          <rect class="box" x="946" y="446" width="418" height="100" rx="8" fill="#451a03" stroke="#f59e0b" stroke-width="1.5"/>
+          <text x="962" y="468" class="svg-title">AWS Cloud, Recall.ai &amp; Object Storage</text>
+          <text x="962" y="486" class="svg-sub">ECR (sampark-meeting-bot + sampark-chrome-cdp) · ECS Fargate</text>
+          <text x="962" y="502" class="svg-sub">Secrets Manager · S3 / Azure Blob / local disk recordings</text>
+          <text x="962" y="518" class="svg-sub">Recall.ai Cloud Provider (/api/v1/bot + /api/webhooks/recall)</text>
+          <text x="962" y="534" class="svg-sub">AWS SigV4 RunTask/StopTask (zero idle Fargate compute cost)</text>
+        </g>
+
+        <!-- ZONE 4: BOT CAPTURE FLEET (y=612..842) -->
+        <rect x="20" y="612" width="1360" height="230" rx="12" fill="rgba(16,185,129,0.06)" stroke="#059669" stroke-width="1.5"/>
+        <text x="36" y="636" class="svg-zone" fill="#34d399">Elastic Bot Capture Fleet — bot-engine/ (1 Worker Pair = 1 Isolated Live Meeting)</text>
+
+        <g class="node" onclick="inspect('Meeting Bot Container (sampark-meeting-bot)', 'bot-engine/src/: Express :3000 (/google/join, /google/stop, /google/leave, /microsoft/join, /zoom/join, /health, /isbusy, /metrics), requireBotServiceAuth, 15s heartbeats, DiskUploader, RedisConsumerService')">
+          <rect class="box" x="36" y="652" width="424" height="172" rx="8" fill="#064e3b" stroke="#10b981" stroke-width="1.5"/>
+          <text x="52" y="676" class="svg-title">sampark-meeting-bot Container (:3000)</text>
+          <text x="52" y="696" class="svg-sub">Entry: xvfb-run-wrapper -&gt; node dist/index.js (UID 1001 nodejs)</text>
+          <text x="52" y="714" class="svg-sub">Routes: /google/{join,stop,leave} · /microsoft/join · /zoom/join</text>
+          <text x="52" y="732" class="svg-sub">Probes: /health · /isbusy · /metrics (Prometheus gauges)</text>
+          <text x="52" y="750" class="svg-sub">Auth: requireBotServiceAuth (fail-closed 503 in prod without key)</text>
+          <text x="52" y="768" class="svg-sub">Lifecycle: /api/workers/register + 15s heartbeat + DiskUploader</text>
+          <text x="52" y="786" class="svg-sub">Queue (optional): Redis 7 BLMOVE (RedisConsumerService)</text>
+          <text x="52" y="804" class="svg-sub">Post-capture: opus remux + WebM duration patch + _audio.mp3</text>
+        </g>
+
+        <g class="node" onclick="inspect('Chrome CDP Sidecar (sampark-chrome-cdp)', 'bot-engine/Dockerfile.chrome-cdp: Real Google Chrome + Xvfb (:99) + PulseAudio null-sink (virtual_output.monitor) + DevTools proxy :9223')">
+          <rect class="box" x="492" y="652" width="388" height="172" rx="8" fill="#064e3b" stroke="#10b981" stroke-width="1.5"/>
+          <text x="508" y="676" class="svg-title">sampark-chrome-cdp Sidecar (:9223 / :4713)</text>
+          <text x="508" y="696" class="svg-sub">Real Google Chrome (cookie-isolated CDP Context per call)</text>
+          <text x="508" y="714" class="svg-sub">Shared Memory: --shm-size=1g (prevents renderer crashes)</text>
+          <text x="508" y="732" class="svg-sub">Virtual Display: Xvfb 1280x800x24 screen capture</text>
+          <text x="508" y="750" class="svg-sub">Virtual Audio: PulseAudio virtual_output.monitor (:4713)</text>
+          <text x="508" y="768" class="svg-sub">Zero cross-call audio bleed between simultaneous workers</text>
+          <text x="508" y="786" class="svg-sub">Injects decrypted storageState JSON into browser context</text>
+        </g>
+
+        <g class="node" onclick="inspect('Platform Meeting Bots &amp; Live Capture', 'GoogleMeetBot.ts (DOM captions + WebRTC intercept + PulseAudio), MicrosoftTeamsBot.ts (FFmpegRecorder x11grab + parec), ZoomBot.ts (AudioContext + RecordingTask)')">
+          <rect class="box" x="912" y="652" width="452" height="172" rx="8" fill="#064e3b" stroke="#10b981" stroke-width="1.5"/>
+          <text x="928" y="676" class="svg-title">Platform Engines &amp; Capture Hooks</text>
+          <text x="928" y="696" class="svg-sub">• Google Meet: GoogleMeetBot + GoogleMeetAdapter (guest/auth)</text>
+          <text x="928" y="714" class="svg-sub">  WebRTC AudioContext hook + MediaRecorder + DOM _captions.txt</text>
+          <text x="928" y="732" class="svg-sub">• MS Teams: MicrosoftTeamsBot (FFmpegRecorder x11grab + parec)</text>
+          <text x="928" y="750" class="svg-sub">• Zoom: ZoomBot (RecordingTask + ContextBridgeTask + RMS silence)</text>
+          <text x="928" y="768" class="svg-sub">• Graceful Exit: empty-room grace, lone participant, /google/stop</text>
+          <text x="928" y="786" class="svg-sub">• Egress: local HTTP upload / S3 / Azure Blob / ScreenApp + webhook</text>
+        </g>
+
+        <!-- STRICT GUTTER-ROUTED ORTHOGONAL CONNECTORS (ZERO BOX OVERLAPS) -->
+        <!-- 1. Client <-> Control Plane REST -->
+        <path d="M 164 124 L 164 210" fill="none" stroke="#7c93c4" stroke-width="1.8" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+        <text x="174" y="160" class="svg-label">HTTPS REST + Cookies</text>
+
+        <!-- 2. Control Plane -> Client SSE -->
+        <path d="M 852 210 L 852 124" fill="none" stroke="#7c93c4" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow)"/>
+        <text x="706" y="160" class="svg-label">SSE Stream (/api/events)</text>
+
+        <!-- 3. Control Plane <-> PostgreSQL (gutter x=882..946 at y=282) -->
+        <path d="M 866 282 L 946 282" fill="none" stroke="#06b6d4" stroke-width="1.8" marker-end="url(#arrow-cyan)" marker-start="url(#arrow-cyan)"/>
+
+        <!-- 4. Calendar & Policy (bottom x=451, y=404) -> Google APIs (left x=946, y=378) via internal gutter y=418 & vertical gutter x=906 -->
+        <path d="M 451 404 L 451 418 L 906 418 L 906 378 L 946 378" fill="none" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+
+        <!-- 5. AI Pipeline (right x=866, y=458) -> Groq & DeepSeek (bottom x=1263, y=422) via x=918 & gap y=434 -->
+        <path d="M 866 458 L 918 458 L 918 434 L 1263 434 L 1263 422" fill="none" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arrow-amber)"/>
+
+        <!-- 6. Providers & Orchestrator (right x=866, y=344) -> AWS/Recall/Storage (left x=946, y=496) via vertical gutter x=896 -->
+        <path d="M 866 344 L 896 344 L 896 496 L 946 496" fill="none" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+
+        <!-- 7. Orchestrator (right x=866, y=382) -> Bot Container (top x=360, y=652) via x=888 & horizontal gutter y=586 -->
+        <path d="M 866 382 L 888 382 L 888 586 L 360 586 L 360 652" fill="none" stroke="#10b981" stroke-width="2" marker-end="url(#arrow-green)"/>
+        <text x="480" y="579" class="svg-label" fill="#34d399">Spawn + POST /join (x-sa-api-key)</text>
+
+        <!-- 8. Bot Container (top x=130, y=652) -> Express Routers (left x=52, y=340) via left gutter x=32 -->
+        <path d="M 130 652 L 130 586 L 32 586 L 32 340 L 52 340" fill="none" stroke="#f43f5e" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow-rose)"/>
+        <text x="142" y="579" class="svg-label" fill="#fda4af">Heartbeats + Webhooks + Audio POST</text>
+
+        <!-- 9. Bot Container <-> Chrome CDP <-> Platform Engines -->
+        <path d="M 460 738 L 492 738" fill="none" stroke="#10b981" stroke-width="2" marker-end="url(#arrow-green)" marker-start="url(#arrow-green)"/>
+        <path d="M 880 738 L 912 738" fill="none" stroke="#10b981" stroke-width="2" marker-end="url(#arrow-green)" marker-start="url(#arrow-green)"/>
+      </svg>
+    </div>
+    <div id="detail-system" class="detail-box">
+      <strong>System Map Ready</strong>
+      <span>Click any component box above to inspect exact file paths, ports, and runtime behavior.</span>
+    </div>
+  </section>
+
+  <!-- TAB 2: END-TO-END CALL & AI FLOW -->
+  <section id="tab-pipeline" class="panel">
+    <div class="diagram-scroll">
+      <svg width="1340" height="580" viewBox="0 0 1340 580" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+          </marker>
+        </defs>
+        <text x="20" y="28" class="svg-zone" fill="#a78bfa">Stage-by-Stage Execution Flow: Trigger -&gt; Dispatch -&gt; Capture -&gt; AI Intelligence -&gt; Scale-In</text>
+
+        <g class="node" onclick="inspect('1. Trigger &amp; Policy Gate', 'Manual POST /api/meetings or CalendarAutoDispatcher checks org_policies (max_active_meetings_per_user, max_active_meetings_per_tenant)')">
+          <rect class="box" x="20" y="52" width="230" height="106" rx="8" fill="#172554" stroke="#3b82f6" stroke-width="1.5"/>
+          <text x="34" y="76" class="svg-title">1. Schedule / Dispatch</text>
+          <text x="34" y="96" class="svg-sub">• Join Now or Calendar Auto-Sync</text>
+          <text x="34" y="114" class="svg-sub">• Checks org_policies concurrency</text>
+          <text x="34" y="132" class="svg-sub">• Creates session + QUEUED job</text>
+          <text x="34" y="148" class="svg-sub">• SSE: MEETING_SCHEDULED</text>
+        </g>
+
+        <g class="node" onclick="inspect('2. Bot Identity &amp; Provider Choice', 'botIdentityPolicy.ts + BotIdentityManager + ProviderRegistry: picks USER_DEDICATED -&gt; ORG_SHARED -&gt; GUEST_BEST_EFFORT, decrypts cookies via AES-256-GCM')">
+          <rect class="box" x="285" y="52" width="245" height="106" rx="8" fill="#2e1065" stroke="#8b5cf6" stroke-width="1.5"/>
+          <text x="299" y="76" class="svg-title">2. Identity &amp; Provider Lease</text>
+          <text x="299" y="96" class="svg-sub">• User Pool -&gt; Org Shared -&gt; Guest</text>
+          <text x="299" y="114" class="svg-sub">• Provider: SELF_HOSTED / RECALL</text>
+          <text x="299" y="132" class="svg-sub">• Decrypts cookies (AES-256-GCM)</text>
+          <text x="299" y="148" class="svg-sub">• Detects REAUTH_REQUIRED</text>
+        </g>
+
+        <g class="node" onclick="inspect('3. Pre-Warm &amp; Worker Reservation', 'scheduler.ts calls prewarmUpcomingMeetings() 90s early; WorkerOrchestrator reserves IDLE worker or spawns new Docker/ECS pair')">
+          <rect class="box" x="565" y="52" width="250" height="106" rx="8" fill="#2e1065" stroke="#8b5cf6" stroke-width="1.5"/>
+          <text x="579" y="76" class="svg-title">3. Pre-Warm &amp; Slot Lease</text>
+          <text x="579" y="96" class="svg-sub">• Lookahead 90s prewarm</text>
+          <text x="579" y="114" class="svg-sub">• Reserve IDLE or spawn new pair</text>
+          <text x="579" y="132" class="svg-sub">• Wait /health HTTP 200</text>
+          <text x="579" y="148" class="svg-sub">• Monotonic fencingToken lock</text>
+        </g>
+
+        <g class="node" onclick="inspect('4. Live Meeting Join &amp; Capture', 'Worker opens Google Meet/Teams/Zoom inside isolated chrome-cdp context, hooks WebRTC audio + PulseAudio + Xvfb + live captions')">
+          <rect class="box" x="850" y="52" width="235" height="106" rx="8" fill="#064e3b" stroke="#10b981" stroke-width="1.5"/>
+          <text x="864" y="76" class="svg-title">4. Join &amp; Capture</text>
+          <text x="864" y="96" class="svg-sub">• Isolated browser context + CDP</text>
+          <text x="864" y="114" class="svg-sub">• Auto-mute mic &amp; cam, join room</text>
+          <text x="864" y="132" class="svg-sub">• PulseAudio .opus + WebM chunks</text>
+          <text x="864" y="148" class="svg-sub">• Live DOM _captions.txt log</text>
+        </g>
+
+        <g class="node" onclick="inspect('5. Recording Finalize &amp; Delivery', 'DiskUploader remuxes opus + WebM duration patch, extracts _audio.mp3, checks dBFS volume, uploads via POST /api/meetings/:id/audio or S3/Azure')">
+          <rect class="box" x="1120" y="52" width="200" height="106" rx="8" fill="#064e3b" stroke="#10b981" stroke-width="1.5"/>
+          <text x="1134" y="76" class="svg-title">5. Media Upload</text>
+          <text x="1134" y="96" class="svg-sub">• Remux + WebM duration fix</text>
+          <text x="1134" y="114" class="svg-sub">• ffmpeg volumedetect</text>
+          <text x="1134" y="132" class="svg-sub">• POST /api/meetings/:id/audio</text>
+          <text x="1134" y="148" class="svg-sub">• Webhook completed</text>
+        </g>
+
+        <line x1="250" y1="105" x2="285" y2="105" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+        <line x1="530" y1="105" x2="565" y2="105" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+        <line x1="815" y1="105" x2="850" y2="105" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+        <line x1="1085" y1="105" x2="1120" y2="105" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+        <line x1="1220" y1="158" x2="1220" y2="214" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+
+        <g class="node" onclick="inspect('6. FFmpeg Compression &amp; Chunking', 'WhisperTranscriptionService prepares 16kHz mono 64k MP3 and splits recordings &gt;18 MB into 600s segments for reliable STT')">
+          <rect class="box" x="1080" y="214" width="240" height="106" rx="8" fill="#451a03" stroke="#f59e0b" stroke-width="1.5"/>
+          <text x="1094" y="238" class="svg-title">6. Normalize &amp; Chunk</text>
+          <text x="1094" y="258" class="svg-sub">• ffmpeg-static 16 kHz mono MP3</text>
+          <text x="1094" y="276" class="svg-sub">• Auto-split &gt;18 MB into 600s parts</text>
+          <text x="1094" y="294" class="svg-sub">• Audio SHA-256 + artifact save</text>
+          <text x="1094" y="310" class="svg-sub">• Startup recovery lock safety</text>
+        </g>
+
+        <g class="node" onclick="inspect('7. Groq Whisper STT + Diarization', 'Groq whisper-large-v3-turbo with 3x backoff retry + silence hallucination guard + AcousticTurnTakingDiarizer + DOM caption reconciliation')">
+          <rect class="box" x="805" y="214" width="240" height="106" rx="8" fill="#451a03" stroke="#f59e0b" stroke-width="1.5"/>
+          <text x="819" y="238" class="svg-title">7. Whisper STT + Speakers</text>
+          <text x="819" y="258" class="svg-sub">• Groq whisper-large-v3-turbo</text>
+          <text x="819" y="276" class="svg-sub">• Silence hallucination cleanup</text>
+          <text x="819" y="294" class="svg-sub">• Turn-taking speaker diarization</text>
+          <text x="819" y="310" class="svg-sub">• Merge real names from captions</text>
+        </g>
+
+        <g class="node" onclick="inspect('8. DeepSeek Intelligence &amp; Zod', 'DeepSeek deepseek-chat generates structured summary, topics, speaker notes, decisions, action items; validated with MeetingIntelligenceSchema')">
+          <rect class="box" x="530" y="214" width="240" height="106" rx="8" fill="#451a03" stroke="#f59e0b" stroke-width="1.5"/>
+          <text x="544" y="238" class="svg-title">8. DeepSeek Intelligence</text>
+          <text x="544" y="258" class="svg-sub">• 2-stage map-reduce &gt;24k chars</text>
+          <text x="544" y="276" class="svg-sub">• 6 prompt templates supported</text>
+          <text x="544" y="294" class="svg-sub">• Timestamped decisions &amp; tasks</text>
+          <text x="544" y="310" class="svg-sub">• Strict Zod JSON validation</text>
+        </g>
+
+        <g class="node" onclick="inspect('9. Persist, Notify UI &amp; Edit', 'Saves to PostgreSQL + emits SSE INTELLIGENCE_READY; users can rename/merge speakers, toggle action items, add bookmarks, export PDF')">
+          <rect class="box" x="275" y="214" width="220" height="106" rx="8" fill="#083344" stroke="#06b6d4" stroke-width="1.5"/>
+          <text x="289" y="238" class="svg-title">9. Save &amp; SSE Push</text>
+          <text x="289" y="258" class="svg-sub">• Persist PG summary &amp; segments</text>
+          <text x="289" y="276" class="svg-sub">• Push SSE INTELLIGENCE_READY</text>
+          <text x="289" y="294" class="svg-sub">• Live speaker/action-item edits</text>
+          <text x="289" y="310" class="svg-sub">• One-click PDF report download</text>
+        </g>
+
+        <g class="node" onclick="inspect('10. Release &amp; Elastic Scale-In', 'Releases bot identity + worker slot; after WORKER_IDLE_TIMEOUT (120s), reclaimStaleResources() stops Docker container or ECS Fargate task')">
+          <rect class="box" x="20" y="214" width="220" height="106" rx="8" fill="#4c0519" stroke="#f43f5e" stroke-width="1.5"/>
+          <text x="34" y="238" class="svg-title">10. Release &amp; Scale-In</text>
+          <text x="34" y="258" class="svg-sub">• Releases bot lease + worker slot</text>
+          <text x="34" y="276" class="svg-sub">• Keeps MIN_WARM_WORKERS warm</text>
+          <text x="34" y="294" class="svg-sub">• Docker stop / ECS StopTask</text>
+          <text x="34" y="310" class="svg-sub">• Marks worker_executions done</text>
+        </g>
+
+        <line x1="1080" y1="267" x2="1045" y2="267" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+        <line x1="805" y1="267" x2="770" y2="267" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+        <line x1="530" y1="267" x2="495" y2="267" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+        <line x1="275" y1="267" x2="240" y2="267" stroke="#94a3b8" stroke-width="2" marker-end="url(#arr2)"/>
+
+        <rect x="20" y="366" width="1300" height="190" rx="10" fill="rgba(244,63,94,0.06)" stroke="#be123c" stroke-width="1.3"/>
+        <text x="38" y="392" class="svg-zone" fill="#fda4af">Built-In Resilience, Retries &amp; Self-Healing Paths</text>
+
+        <g class="node" onclick="inspect('Dead-Letter Replay', 'Failed webhooks stored in webhook_events can be inspected and replayed in Admin &amp; Bots (SettingsTab.tsx) -&gt; POST /api/admin/webhooks/:eventId/replay')">
+          <rect class="box" x="38" y="410" width="295" height="126" rx="8" fill="#18233d" stroke="#f43f5e" stroke-width="1.3"/>
+          <text x="52" y="434" class="svg-title">Webhook Idempotency &amp; DLQ</text>
+          <text x="52" y="454" class="svg-sub">• recordWebhookEventOnce() dedup</text>
+          <text x="52" y="472" class="svg-sub">• Dead-letter replay in SettingsTab</text>
+          <text x="52" y="490" class="svg-sub">• Protects against duplicate callbacks</text>
+        </g>
+
+        <g class="node" onclick="inspect('Stale Lease Recovery', 'reclaimStaleResources() frees crashed workers after 180s stale reservation timeout and stops orphaned dynamic containers')">
+          <rect class="box" x="358" y="410" width="305" height="126" rx="8" fill="#18233d" stroke="#f43f5e" stroke-width="1.3"/>
+          <text x="372" y="434" class="svg-title">Crash &amp; Stale-Lock Reclaim</text>
+          <text x="372" y="454" class="svg-sub">• 180s reservation timeout cleanup</text>
+          <text x="372" y="472" class="svg-sub">• Startup syncDynamicHandlesFromDb()</text>
+          <text x="372" y="490" class="svg-sub">• Reclaims interrupted processing calls</text>
+        </g>
+
+        <g class="node" onclick="inspect('Auth Expiry vs Infra Failure', 'Expired Google cookies trigger BOT_REAUTH_REQUIRED cleanly without blaming workers or breaking healthy bots in the pool')">
+          <rect class="box" x="688" y="410" width="305" height="126" rx="8" fill="#18233d" stroke="#f43f5e" stroke-width="1.3"/>
+          <text x="702" y="434" class="svg-title">Cookie Health Isolation</text>
+          <text x="702" y="454" class="svg-sub">• SIGN_IN_PAGE marks REAUTH_REQUIRED</text>
+          <text x="702" y="472" class="svg-sub">• Falls back to next bot or Guest mode</text>
+          <text x="702" y="490" class="svg-sub">• Logs diagnostic screenshots safely</text>
+        </g>
+
+        <g class="node" onclick="inspect('State Machine Guards', 'stateMachine.ts enforces valid transitions: SCHEDULED -&gt; QUEUED -&gt; PREPARING -&gt; JOINING -&gt; WAITING_FOR_ADMISSION -&gt; RECORDING -&gt; PROCESSING -&gt; COMPLETED')">
+          <rect class="box" x="1018" y="410" width="284" height="126" rx="8" fill="#18233d" stroke="#f43f5e" stroke-width="1.3"/>
+          <text x="1032" y="434" class="svg-title">Strict State Machine</text>
+          <text x="1032" y="454" class="svg-sub">• QUEUED never counts toward quota</text>
+          <text x="1032" y="472" class="svg-sub">• Monotonic fencingToken checks</text>
+          <text x="1032" y="490" class="svg-sub">• Graceful empty-room auto-leave</text>
+        </g>
+      </svg>
+    </div>
+    <div id="detail-pipeline" class="detail-box">
+      <strong>Pipeline View Ready</strong>
+      <span>Every meeting passes through deterministic leasing, isolated media capture, and schema-validated AI summarization.</span>
+    </div>
+  </section>
+
+  <!-- TAB 3: POSTGRESQL SCHEMA (25 TABLES) -->
+  <section id="tab-database" class="panel">
+    <div class="grid-cards">
+      <div class="card" style="border-top:3px solid var(--cyan)">
+        <h3><i class="dot" style="background:var(--cyan)"></i>Users, Policies &amp; Bot Identity Pool (5 Tables)</h3>
+        <ul>
+          <li><code>meeting_users</code> — Google OAuth users, <code>ADMIN</code>/<code>MEMBER</code> roles, org membership (<code>003</code>)</li>
+          <li><code>org_policies</code> — Join strategy (<code>AUTHENTICATED_FIRST</code>), guest fallback, <code>max_bots_per_user</code>, <code>max_active_meetings_per_user</code>, <code>max_active_meetings_per_tenant</code> (<code>005</code>)</li>
+          <li><code>bot_identities</code> — Org-shared &amp; user-owned Google assistant accounts with <code>AES-256-GCM</code> encrypted <code>storageState</code> (<code>004</code>)</li>
+          <li><code>bot_identity_leases</code> — Exclusive active-call lock per assistant identity (<code>005</code>)</li>
+          <li><code>bot_identity_audit_logs</code> — Connect/verify/revoke/reauth audit trail (<code>004</code>)</li>
+        </ul>
+      </div>
+
+      <div class="card" style="border-top:3px solid var(--blue)">
+        <h3><i class="dot" style="background:var(--blue)"></i>Google Calendar &amp; Auto-Dispatch (5 Tables)</h3>
+        <ul>
+          <li><code>calendar_connections</code> — Encrypted OAuth refresh/access tokens per user (<code>002</code>)</li>
+          <li><code>calendar_sync_states</code> — Incremental Google Calendar <code>syncToken</code> &amp; last reconcile timestamps (<code>002</code>)</li>
+          <li><code>calendar_watch_channels</code> — Push webhook channel registrations (<code>002</code>)</li>
+          <li><code>calendar_events</code> — Classified Meet/Zoom/Teams events (<code>002</code>)</li>
+          <li><code>calendar_event_subscribers</code> — Multi-user deduplication when teammates invite bots to the same event (<code>005</code>)</li>
+        </ul>
+      </div>
+
+      <div class="card" style="border-top:3px solid var(--purple)">
+        <h3><i class="dot" style="background:var(--purple)"></i>Sessions, Jobs &amp; Worker Fleet (6 Tables)</h3>
+        <ul>
+          <li><code>meeting_sessions</code> — Core lifecycle state, URL, timestamps, diagnostics, dispatch/admission metrics (<code>001</code>)</li>
+          <li><code>meeting_jobs</code> — Due-time scheduler queue &amp; retry metadata (<code>001</code>)</li>
+          <li><code>meeting_workers</code> — Registered pool/Docker/ECS workers, heartbeats, active capacity &amp; container metadata (<code>001</code>)</li>
+          <li><code>worker_executions</code> — Historical &amp; live execution audit per worker container/ECS task (<code>010</code>)</li>
+          <li><code>meeting_events</code> — Lifecycle state-transition audit log (<code>001</code>)</li>
+          <li><code>webhook_events</code> — Idempotent webhook deduplication &amp; dead-letter replay log (<code>001</code>)</li>
+        </ul>
+      </div>
+
+      <div class="card" style="border-top:3px solid var(--amber)">
+        <h3><i class="dot" style="background:var(--amber)"></i>Media, AI Intelligence &amp; Migrations (9 Tables)</h3>
+        <ul>
+          <li><code>meeting_artifacts</code> — Recorded audio/video files, SHA-256 checksums, sizes, storage providers (<code>001</code>)</li>
+          <li><code>meeting_participants</code> — Deduplicated attendee roster per meeting (<code>001</code>)</li>
+          <li><code>meeting_participant_events</code> — Join/leave timeline &amp; live caption events (<code>001</code>)</li>
+          <li><code>transcript_segments</code> — Diarized timestamped utterance segments (<code>001</code>)</li>
+          <li><code>speaker_mappings</code> — Manual rename &amp; speaker-merge overrides (<code>009</code>)</li>
+          <li><code>meeting_summaries</code> — Structured DeepSeek JSON (<code>executiveSummary</code>, decisions, risks, topics) (<code>001</code>)</li>
+          <li><code>meeting_action_items</code> — Trackable tasks, owners, priorities &amp; completion toggles (<code>001</code>)</li>
+          <li><code>meeting_bookmarks</code> — Timestamped moment bookmarks (<code>009</code>)</li>
+          <li><code>schema_migrations</code> — Ordered SQL migration tracker (<code>001</code>–<code>010</code>)</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: ELASTIC SCALING MODES -->
+  <section id="tab-scaling" class="panel">
+    <div class="grid-cards">
+      <div class="card" style="border-top:3px solid var(--blue)">
+        <h3>Mode 1: <code>pool</code> (Static Dev Pool)</h3>
+        <ul>
+          <li><strong>Config:</strong> <code>WORKER_ORCHESTRATOR_MODE=pool</code> (default)</li>
+          <li><strong>How it runs:</strong> Routes calls across static workers listed in <code>MEETING_BOT_URLS</code> (e.g., Compose <code>worker-1 :3001</code> &amp; <code>worker-2 :3002</code>).</li>
+          <li><strong>Best for:</strong> Fast local development up to 2 simultaneous calls; extra calls wait cleanly in <code>QUEUED</code>.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="border-top:3px solid var(--emerald)">
+        <h3>Mode 2: <code>docker</code> (Single-Host Elastic Burst)</h3>
+        <ul>
+          <li><strong>Config:</strong> <code>WORKER_ORCHESTRATOR_MODE=docker</code> + <code>WORKER_DOCKER_NETWORK=bot-engine_default</code></li>
+          <li><strong>How it runs:</strong> Spawns paired <code>sampark-chrome-cdp</code> + <code>sampark-meeting-bot</code> containers via Docker CLI with ephemeral <code>0o600</code> env-files whenever busy demand exceeds free slots or <code>90s</code> before scheduled start.</li>
+          <li><strong>OOM Guard:</strong> Pauses spawning if host <code>os.freemem() &lt; ELASTIC_MIN_FREE_RAM_MB</code> (verified live for 3 workers on 16 GB laptop). Stops &amp; removes idle containers after <code>WORKER_IDLE_TIMEOUT</code>.</li>
+        </ul>
+      </div>
+
+      <div class="card" style="border-top:3px solid var(--amber)">
+        <h3>Mode 3: <code>ecs</code> (AWS Production Unlimited Scale)</h3>
+        <ul>
+          <li><strong>Config:</strong> <code>WORKER_ORCHESTRATOR_MODE=ecs</code>, <code>MAX_WORKER_CONTAINERS=0</code>, <code>MAX_GLOBAL_ACTIVE_MEETINGS=0</code></li>
+          <li><strong>How it runs:</strong> Calls AWS ECS Fargate <code>RunTask</code>, <code>DescribeTasks</code>, and <code>StopTask</code> directly over AWS SigV4 using <a href="../deploy/aws-ecs-worker-task.json">aws-ecs-worker-task.json</a> (<code>2 vCPU / 4 GB / 1 GB shm</code> per call).</li>
+          <li><strong>Best for:</strong> 10, 50, or 100+ simultaneous meetings across users with zero host RAM limit and near-zero idle cost overnight.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  function showTab(name, btn) {
+    document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+    document.getElementById('tab-' + name).classList.add('active');
+    if (btn) btn.classList.add('active');
+  }
+
+  function inspect(title, desc) {
+    document.querySelectorAll('.detail-box').forEach((box) => {
+      box.replaceChildren();
+      const strong = document.createElement('strong');
+      strong.textContent = title;
+      const span = document.createElement('span');
+      span.textContent = desc;
+      box.append(strong, span);
+    });
+  }
+</script>
+</body>
+</html>

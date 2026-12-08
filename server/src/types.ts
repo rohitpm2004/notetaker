@@ -66,6 +66,8 @@ export interface MeetingSession {
   botIdentityId?: string;
   identityMode?: BotIdentityMode;
   joinEligibilityNote?: string;
+  eligibilityStatus?: MeetingEligibilityStatus;
+  preferredBotIdentityId?: string;
   guestEscalationUsed?: boolean;
   captureSource: 'EXTENSION' | 'BOT';
   captureProvider?: CaptureProviderType;
@@ -130,6 +132,39 @@ export interface MeetingArtifact {
   uploadStatus: 'PENDING' | 'COMPLETED' | 'FAILED';
   retentionUntil?: string;
   metadata?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type SpeakerIdentityState = 'IDENTIFIED' | 'SUGGESTED' | 'UNVERIFIED' | 'UNKNOWN';
+
+export type SummaryTemplateType =
+  | 'GENERAL'
+  | 'PROJECT_REVIEW'
+  | 'CLIENT_MEETING'
+  | 'PLANNING'
+  | 'INTERVIEW'
+  | 'WEEKLY_STATUS';
+
+export interface SpeakerMappingRecord {
+  id: string;
+  meetingId: string;
+  speakerId: string;
+  canonicalName: string;
+  participantId?: string;
+  identityState: SpeakerIdentityState;
+  confidence: number;
+  evidenceSource?: string;
+  verifiedBy?: string;
+  updatedAt: string;
+}
+
+export interface MeetingBookmarkRecord {
+  id: string;
+  meetingId: string;
+  segmentIndex?: number;
+  timestampSec: number;
+  label: string;
+  createdBy?: string;
   createdAt: string;
 }
 
@@ -200,6 +235,8 @@ export const MeetingIntelligenceSchema = z.object({
       z.object({
         topic: z.string(),
         details: z.array(z.string()).default([]),
+        context: z.string().optional(),
+        timestampSec: z.number().optional(),
       })
     )
     .default([]),
@@ -238,6 +275,7 @@ export const MeetingIntelligenceSchema = z.object({
         z.string(),
         z.object({
           decision: z.string(),
+          context: z.string().optional(),
           evidenceTimestamp: z.number().optional(),
         }),
       ])
@@ -246,11 +284,16 @@ export const MeetingIntelligenceSchema = z.object({
   actionItems: z
     .array(
       z.object({
+        id: z.string().optional(),
         role: z.string().default('GENERAL'),
         task: z.string(),
         owner: z.string().default('Unassigned'),
         deadline: z.string().optional(),
+        priority: z.enum(['LOW', 'MEDIUM', 'HIGH']).optional(),
         status: z.string().default('OPEN'),
+        completed: z.boolean().optional(),
+        evidenceTimestamp: z.number().optional(),
+        updatedAt: z.string().optional(),
       })
     )
     .default([]),
@@ -291,12 +334,17 @@ export interface MeetingSummary {
   lifecycleState?: MeetingState;
   scheduledAt?: string;
   originalTimezone?: string;
+  actualJoinAt?: string;
+  actualCompletedAt?: string;
+  durationSeconds?: number;
   dispatchDelayMs?: number;
   admissionDurationMs?: number;
   workerId?: string;
   rawTranscript: string;
   transcriptSegments?: TranscriptSegment[];
   participants?: MeetingParticipant[];
+  speakerMappings?: SpeakerMappingRecord[];
+  bookmarks?: MeetingBookmarkRecord[];
   artifacts?: MeetingArtifact[];
   audioUrl?: string;
   videoUrl?: string;
@@ -305,6 +353,7 @@ export interface MeetingSummary {
   audioQualityState?: string;
   audioQualityReason?: string;
   structuredSummary?: StructuredMeetingDetails;
+  summaryTemplate?: SummaryTemplateType;
   captureSource: 'EXTENSION' | 'BOT';
   errorCode?: string;
   errorMessage?: string;
@@ -330,6 +379,10 @@ export const CreateScheduledMeetingSchema = z.object({
   botEmail: z.preprocess(
     (v) => (typeof v === 'string' && !v.trim() ? undefined : v),
     z.string().email().optional()
+  ),
+  preferredBotIdentityId: z.preprocess(
+    (v) => (typeof v === 'string' && !v.trim() ? undefined : v),
+    z.string().max(128).optional()
   ),
   maxDurationMinutes: z.number().int().min(5).max(720).default(480),
   emptyGraceSeconds: z.number().int().min(30).max(1800).default(300),
@@ -451,6 +504,35 @@ export interface UserProfile {
   lastLoginAt: string;
 }
 
+export type BotAccountStatus =
+  | 'PENDING_CONNECTION'
+  | 'AUTHENTICATING'
+  | 'CONNECTED'
+  | 'VERIFYING'
+  | 'READY'
+  | 'BUSY'
+  | 'REAUTH_REQUIRED'
+  | 'AUTH_FAILED'
+  | 'DISABLED'
+  | 'DISCONNECTING';
+
+export type ReservationStatus =
+  | 'AVAILABLE'
+  | 'RESERVED'
+  | 'PROVISIONING'
+  | 'JOINING'
+  | 'WAITING_FOR_HOST'
+  | 'RECORDING'
+  | 'FINALIZING'
+  | 'RELEASED';
+
+export type MeetingEligibilityStatus =
+  | 'ELIGIBLE'
+  | 'INVITATION_REQUIRED'
+  | 'ACCESS_UNVERIFIED'
+  | 'HOST_ADMISSION_REQUIRED'
+  | 'INELIGIBLE';
+
 export type BotIdentityAuthStatus = 'UNCONFIGURED' | 'VALID' | 'EXPIRED' | 'REVOKED';
 export type BotIdentityMode = 'DEDICATED_ACCOUNT' | 'GUEST_BEST_EFFORT' | 'BLOCKED_AUTH_REQUIRED';
 export type CanonicalOrgJoinStrategy =
@@ -479,26 +561,113 @@ export function normalizeJoinStrategy(s?: OrgJoinStrategy): CanonicalOrgJoinStra
   }
 }
 
+export function deriveCanonicalBotStatus(bot: {
+  authStatus: BotIdentityAuthStatus;
+  identityStatus?: BotAccountStatus;
+  isEnabled: boolean;
+  activeSessionId?: string;
+  activeSessionCount?: number;
+}): BotAccountStatus {
+  if (!bot.isEnabled) return 'DISABLED';
+  if (bot.identityStatus === 'DISCONNECTING' || bot.identityStatus === 'AUTHENTICATING' || bot.identityStatus === 'VERIFYING') {
+    return bot.identityStatus;
+  }
+  if ((bot.activeSessionCount ?? (bot.activeSessionId ? 1 : 0)) > 0) {
+    return 'BUSY';
+  }
+  if (bot.authStatus === 'VALID') return 'READY';
+  if (bot.authStatus === 'EXPIRED') return 'REAUTH_REQUIRED';
+  if (bot.authStatus === 'REVOKED') return bot.identityStatus === 'AUTH_FAILED' ? 'AUTH_FAILED' : 'DISABLED';
+  return bot.identityStatus === 'AUTH_FAILED' ? 'AUTH_FAILED' : 'PENDING_CONNECTION';
+}
+
 export interface BotIdentityRecord {
   id: string;
   displayName: string;
   email?: string;
   workspaceDomain?: string;
   platform: MeetingProvider;
+  ownerUserId?: string;
+  organizationId?: string;
+  providerAccountId?: string;
+  avatarUrl?: string;
   authType?: BotAuthType;
   providerLoginId?: string;
   providerLoginGroupId?: string;
   profileDir?: string;
+  profileStorageReference?: string;
   maxConcurrentSessions?: number;
   activeSessionCount?: number;
   assignedWorkerId?: string;
   encryptedStorageState?: string;
   authStatus: BotIdentityAuthStatus;
+  identityStatus?: BotAccountStatus;
+  verificationStatus?: string;
   activeSessionId?: string;
   isEnabled: boolean;
+  priority?: number;
+  lastAuthenticatedAt?: string;
   lastVerifiedAt?: string;
+  lastUsedAt?: string;
+  lastErrorCode?: string;
+  lastErrorMessage?: string;
+  credentialKeyVersion?: string;
+  credentialRevokedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface BotReservationRecord {
+  id: string;
+  botIdentityId: string;
+  meetingId: string;
+  workerId?: string;
+  reservationStatus: ReservationStatus;
+  reservedAt: string;
+  leaseExpiresAt?: string;
+  lastHeartbeatAt: string;
+  releasedAt?: string;
+  failureReason?: string;
+  idempotencyKey?: string;
+}
+
+export interface WorkerExecutionRecord {
+  id: string;
+  workerId: string;
+  containerId?: string;
+  meetingId: string;
+  botIdentityId?: string;
+  executionStatus: string;
+  startedAt: string;
+  completedAt?: string;
+  heartbeatAt: string;
+  resourceUsageMetadata?: Record<string, unknown>;
+  lastError?: string;
+}
+
+export interface PoolCapacitySummary {
+  botPool: {
+    total: number;
+    available: number;
+    busy: number;
+    needsAttention: number;
+    disabled: number;
+  };
+  workerPool: {
+    totalSlots: number;
+    occupiedSlots: number;
+    freeSlots: number;
+    unhealthyWorkers: number;
+    queuedMeetings: number;
+    maxGlobalActiveMeetings: number;
+    orchestratorMode: string;
+  };
+  quota: {
+    maxBotsPerUser: number;
+    usedBots: number;
+    maxActiveMeetingsPerUser: number;
+    activeMeetingsForUser: number;
+  };
 }
 
 export interface OrgPolicyRecord {
@@ -510,6 +679,9 @@ export interface OrgPolicyRecord {
   requireAdminBotApproval: boolean;
   assistantGroupEmail?: string;
   defaultBotDisplayName: string;
+  maxBotsPerUser?: number;
+  maxActiveMeetingsPerUser?: number;
+  maxActiveMeetingsPerTenant?: number;
   updatedAt: string;
 }
 
@@ -536,8 +708,9 @@ export interface WebhookEventRecord {
   receivedAt: string;
 }
 
-export type PublicBotIdentity = Omit<BotIdentityRecord, 'encryptedStorageState'> & {
+export type PublicBotIdentity = Omit<BotIdentityRecord, 'encryptedStorageState' | 'profileDir'> & {
   hasCredentials: boolean;
+  canonicalStatus: BotAccountStatus;
 };
 
 export interface BotIdentityAuditLog {

@@ -6,6 +6,7 @@ import {
   FileText,
   CheckSquare,
   Activity,
+  Bot,
   Settings,
   Calendar,
 } from 'lucide-react';
@@ -36,12 +37,9 @@ export const NavigationTabs: React.FC<NavigationTabsProps> = ({
     { id: 'calendar' as TabType, label: 'Calendar Sync', icon: Calendar },
     { id: 'intelligence' as TabType, label: 'Intelligence', icon: FileText },
     { id: 'actions' as TabType, label: 'Action Items', icon: CheckSquare },
-    ...(isAdmin
-      ? [
-          { id: 'operations' as TabType, label: 'Operations', icon: Activity },
-          { id: 'settings' as TabType, label: 'Admin & Bots', icon: Settings },
-        ]
-      : []),
+    ...(isAdmin ? [{ id: 'operations' as TabType, label: 'Operations', icon: Activity }] : []),
+    { id: 'my-bots' as TabType, label: 'My Bots', icon: Bot },
+    { id: 'settings' as TabType, label: isAdmin ? 'Admin & Bots' : 'Settings', icon: Settings },
   ];
 
   return (
@@ -55,7 +53,7 @@ export const NavigationTabs: React.FC<NavigationTabsProps> = ({
               <button
                 key={tab.id}
                 onClick={() => onTabChange(tab.id)}
-                className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap ${
+                className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-1 ${
                   isActive
                     ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-200'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'

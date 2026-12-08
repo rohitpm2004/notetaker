@@ -69,7 +69,7 @@ export class CalendarSyncService {
     let newSyncToken: string | undefined = undefined;
     let syncedCount = 0;
 
-    const lookaheadDays = parseInt(process.env.GOOGLE_CALENDAR_LOOKAHEAD_DAYS || '90', 10);
+    const lookaheadDays = parseInt(process.env.GOOGLE_CALENDAR_LOOKAHEAD_DAYS || '100', 10);
     const now = new Date();
     const timeMin = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString(); // 7 days historical
     const timeMax = new Date(now.getTime() + lookaheadDays * 24 * 60 * 60 * 1000).toISOString();

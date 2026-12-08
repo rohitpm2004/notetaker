@@ -7,6 +7,7 @@ import { selectJoinIdentityPolicy } from './services/botIdentityPolicy.js';
 import { WorkerManager } from './services/workerManager.js';
 import { MeetingScheduler } from './services/scheduler.js';
 import { createBotRouter } from './routes/bot.js';
+import { createWebhooksRouter } from './routes/webhooks.js';
 
 describe('Employee Calendar Identity vs AI Bot Identity Separation', () => {
   let db: DatabaseService;
@@ -14,7 +15,7 @@ describe('Employee Calendar Identity vs AI Bot Identity Separation', () => {
   let workerMgr: WorkerManager;
 
   beforeEach(async () => {
-    db = new DatabaseService({ disablePostgres: true, localDbPath: 'NUL' });
+    db = new DatabaseService({ disablePostgres: true, localDbPath: ':memory:' });
     await db.initPromise;
     botMgr = new BotIdentityManager(db);
     await botMgr.seedDefaultBotIdentities();
@@ -363,6 +364,233 @@ describe('Employee Calendar Identity vs AI Bot Identity Separation', () => {
       expect(dispatchedBody.storageState?.cookies?.[0]?.value).toBe('fresh-bot-sid');
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('prefers caller personal backup bot over org pool while isolating across users', async () => {
+    const aliceBackup = await botMgr.ensureUserBackupIdentity('usr_alice', 'alice.backup@gmail.com');
+    await botMgr.saveAuthenticatedSession(
+      aliceBackup.id,
+      'alice.backup@gmail.com',
+      { cookies: [{ name: 'SID', value: 'alice-sid' }] },
+      'usr_alice'
+    );
+    const bobBackup = await botMgr.ensureUserBackupIdentity('usr_bob', 'bob.backup@gmail.com');
+    await botMgr.saveAuthenticatedSession(
+      bobBackup.id,
+      'bob.backup@gmail.com',
+      { cookies: [{ name: 'SID', value: 'bob-sid' }] },
+      'usr_bob'
+    );
+    await botMgr.saveAuthenticatedSession(
+      'bot_assistant_1',
+      'org-pool@samparksaathi.ai',
+      { cookies: [{ name: 'SID', value: 'pool-sid' }] },
+      'admin'
+    );
+
+    const identities = await db.getBotIdentities();
+    const workers = await db.getWorkers();
+
+    // Even with personal backup configured, GUEST_FIRST always attempts guest first
+    const aliceInitial = selectJoinIdentityPolicy({
+      provider: 'GOOGLE_MEET',
+      ownerUserId: 'usr_alice',
+      employeeFirstName: 'Alice',
+      botIdentities: identities,
+      workers,
+      guestModeAllowed: true,
+      strategy: 'GUEST_FIRST',
+    });
+    expect(aliceInitial.mode).toBe('GUEST_BEST_EFFORT');
+
+    // Explicit preferredBotIdentityId overrides GUEST_FIRST so caller's chosen assistant joins
+    const alicePreferred = selectJoinIdentityPolicy({
+      provider: 'GOOGLE_MEET',
+      ownerUserId: 'usr_alice',
+      employeeFirstName: 'Alice',
+      preferredBotIdentityId: aliceBackup.id,
+      botIdentities: identities,
+      workers,
+      guestModeAllowed: true,
+      strategy: 'GUEST_FIRST',
+    });
+    expect(alicePreferred.mode).toBe('DEDICATED_ACCOUNT');
+    expect(alicePreferred.botIdentity?.id).toBe(aliceBackup.id);
+
+    // On escalation, Alice gets Alice's personal backup (never Bob's or org pool's)
+    const aliceFallback = selectJoinIdentityPolicy({
+      provider: 'GOOGLE_MEET',
+      ownerUserId: 'usr_alice',
+      employeeFirstName: 'Alice',
+      botIdentities: identities,
+      workers,
+      guestModeAllowed: false,
+      requireDedicatedAuth: true,
+      strategy: 'AUTHENTICATED_FIRST',
+    });
+    expect(aliceFallback.mode).toBe('DEDICATED_ACCOUNT');
+    expect(aliceFallback.botIdentity?.id).toBe(aliceBackup.id);
+    expect(aliceFallback.botIdentity?.email).toBe('alice.backup@gmail.com');
+
+    // Charlie (no personal backup) falls back to org pool, never Alice/Bob private accounts
+    const charlieFallback = selectJoinIdentityPolicy({
+      provider: 'GOOGLE_MEET',
+      ownerUserId: 'usr_charlie',
+      employeeFirstName: 'Charlie',
+      botIdentities: identities,
+      workers,
+      guestModeAllowed: false,
+      requireDedicatedAuth: true,
+      strategy: 'AUTHENTICATED_FIRST',
+    });
+    expect(charlieFallback.mode).toBe('DEDICATED_ACCOUNT');
+    expect(charlieFallback.botIdentity?.id).toBe('bot_assistant_1');
+  });
+
+  it('escalates guest join failures (GUEST_ACCESS_REJECTED / JOIN_FAILED) once to personal backup, but never on GOOGLE_SECURITY_CHALLENGE or HOST_DENIED', async () => {
+    await db.upsertOrgPolicy({
+      orgId: 'default-org',
+      defaultCaptureProvider: 'SELF_HOSTED',
+      joinStrategy: 'GUEST_FIRST',
+      allowGuestFallback: true,
+      allowedPlatforms: ['GOOGLE_MEET', 'ZOOM', 'MS_TEAMS'],
+      requireAdminBotApproval: false,
+      defaultBotDisplayName: 'Sampark Saathi AI Meeting Assistant',
+      updatedAt: new Date().toISOString(),
+    });
+
+    const aliceBackup = await botMgr.ensureUserBackupIdentity('usr_alice', 'alice.backup@gmail.com');
+    await botMgr.saveAuthenticatedSession(
+      aliceBackup.id,
+      'alice.backup@gmail.com',
+      { cookies: [{ name: 'SID', value: 'alice-sid' }] },
+      'usr_alice'
+    );
+
+    const webhooks = createWebhooksRouter(db, {} as any, {} as any, workerMgr, botMgr);
+
+    const scheduler = new MeetingScheduler(db, workerMgr, undefined, botMgr);
+    const guestSession = await scheduler.scheduleMeeting(
+      {
+        meetingTitle: 'Guest Block Test',
+        meetingUrl: 'https://meet.google.com/aaa-bbbb-ccc',
+        timezone: 'Asia/Kolkata',
+        botDisplayName: "Alice's Assistant",
+        maxDurationMinutes: 60,
+        emptyGraceSeconds: 300,
+        recordingPreferences: { recordVideo: true, recordAudio: true, captureSlides: true },
+      },
+      { orgId: 'default-org', userId: 'usr_alice', role: 'MEMBER' },
+      false
+    );
+    await db.updateSessionIdentityAllocation(guestSession.id, {
+      identityMode: 'GUEST_BEST_EFFORT',
+      botDisplayName: "Alice's Assistant",
+    });
+    await db.transitionMeetingState(guestSession.id, 'PREPARING', 'TEST', 'test');
+    await db.transitionMeetingState(guestSession.id, 'JOINING', 'TEST', 'test');
+
+    await webhooks.applyNormalizedEvent({
+      eventId: 'evt_guest_rejected_1',
+      source: 'SELF_HOSTED',
+      eventType: 'status',
+      sessionId: guestSession.id,
+      nextState: 'JOIN_FAILED',
+      errorCode: 'GUEST_ENTRY_BLOCKED',
+      errorMessage: 'Meet rejected guest entry before admission',
+      rawPayload: {},
+    });
+
+    const escalated = await db.getSessionById(guestSession.id);
+    expect(escalated?.state).toBe('QUEUED');
+    expect(escalated?.guestEscalationUsed).toBe(true);
+    expect(escalated?.identityMode).toBe('DEDICATED_ACCOUNT');
+    expect(escalated?.botIdentityId).toBe(aliceBackup.id);
+
+    // Explicit host deny must NOT auto-retry with backup
+    const deniedSession = await scheduler.scheduleMeeting(
+      {
+        meetingTitle: 'Host Denied Test',
+        meetingUrl: 'https://meet.google.com/ddd-eeee-fff',
+        timezone: 'Asia/Kolkata',
+        botDisplayName: "Alice's Assistant",
+        maxDurationMinutes: 60,
+        emptyGraceSeconds: 300,
+        recordingPreferences: { recordVideo: true, recordAudio: true, captureSlides: true },
+      },
+      { orgId: 'default-org', userId: 'usr_alice', role: 'MEMBER' },
+      false
+    );
+    await db.updateSessionIdentityAllocation(deniedSession.id, {
+      identityMode: 'GUEST_BEST_EFFORT',
+      botDisplayName: "Alice's Assistant",
+    });
+    await db.transitionMeetingState(deniedSession.id, 'PREPARING', 'TEST', 'test');
+    await db.transitionMeetingState(deniedSession.id, 'JOINING', 'TEST', 'test');
+
+    await webhooks.applyNormalizedEvent({
+      eventId: 'evt_host_denied_1',
+      source: 'SELF_HOSTED',
+      eventType: 'status',
+      sessionId: deniedSession.id,
+      nextState: 'ACCESS_DENIED',
+      errorCode: 'HOST_DENIED',
+      errorMessage: 'Host denied entry',
+      rawPayload: {},
+    });
+
+    const afterDeny = await db.getSessionById(deniedSession.id);
+    expect(afterDeny?.state).toBe('ACCESS_DENIED');
+    expect(afterDeny?.guestEscalationUsed).toBeFalsy();
+  });
+
+  it('allows non-admin MEMBER users to manage only their own personal backup email via /api/bot/my-backup', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/bot', createBotRouter(botMgr));
+
+    const srv = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = srv.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}/api/bot`;
+
+    try {
+      const connectRes = await fetch(`${base}/my-backup/connect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-id': 'usr_alice',
+          'x-user-role': 'MEMBER',
+        },
+        body: JSON.stringify({
+          email: 'alice.backup@gmail.com',
+          storageState: { cookies: [{ name: 'SID', value: 'alice-secret-cookie' }] },
+        }),
+      });
+      expect(connectRes.status).toBe(200);
+      const connectBody = (await connectRes.json()) as any;
+      expect(connectBody.identity?.email).toBe('alice.backup@gmail.com');
+      expect(connectBody.identity?.authStatus).toBe('VALID');
+      expect(connectBody.identity?.hasCredentials).toBe(true);
+      expect(connectBody.identity?.encryptedStorageState).toBeUndefined();
+
+      // Alice sees her own backup
+      const aliceGet = await fetch(`${base}/my-backup`, {
+        headers: { 'x-user-id': 'usr_alice', 'x-user-role': 'MEMBER' },
+      });
+      const aliceData = (await aliceGet.json()) as any;
+      expect(aliceData.identity?.email).toBe('alice.backup@gmail.com');
+
+      // Bob cannot see Alice's backup
+      const bobGet = await fetch(`${base}/my-backup`, {
+        headers: { 'x-user-id': 'usr_bob', 'x-user-role': 'MEMBER' },
+      });
+      const bobData = (await bobGet.json()) as any;
+      expect(bobData.identity).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
   });
 });

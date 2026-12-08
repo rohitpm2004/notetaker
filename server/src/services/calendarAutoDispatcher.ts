@@ -116,6 +116,8 @@ export class CalendarAutoDispatcher {
             organizerSelf: Boolean(evt.organizer?.self),
             attendees: evt.attendees,
             employeeFirstName,
+            ownerUserId: conn.userId,
+            organizationId: evt.orgId,
             botIdentities: allIdentities,
             workers: allWorkers,
             guestModeAllowed: isGuestModeAllowedForPolicy(orgPolicy),

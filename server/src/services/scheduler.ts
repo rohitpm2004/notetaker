@@ -2,6 +2,7 @@ import { DatabaseService } from '../database.js';
 import { AuthContext } from './security.js';
 import { validateMeetingUrl } from './urlValidator.js';
 import { WorkerManager } from './workerManager.js';
+import { WorkerOrchestrator, getOrchestratorConfig } from './workerOrchestrator.js';
 import { BotIdentityManager } from './botIdentityManager.js';
 import {
   extractAssistantFirstName,
@@ -11,7 +12,15 @@ import {
   selectJoinIdentityPolicy,
 } from './botIdentityPolicy.js';
 import { ProviderRegistry } from '../providers/ProviderRegistry.js';
-import { BotIdentityMode, CaptureProviderType, MeetingJob, MeetingProvider, MeetingSession } from '../types.js';
+import { eventBus } from './eventBus.js';
+import {
+  BotIdentityMode,
+  CaptureProviderType,
+  MeetingEligibilityStatus,
+  MeetingJob,
+  MeetingProvider,
+  MeetingSession,
+} from '../types.js';
 
 /**
  * Converts a local date (`YYYY-MM-DD`) and time (`HH:mm`) in an IANA timezone
@@ -80,7 +89,9 @@ export interface ScheduleInput {
   botDisplayName: string;
   botEmail?: string;
   botIdentityId?: string;
+  preferredBotIdentityId?: string;
   identityMode?: BotIdentityMode;
+  eligibilityStatus?: MeetingEligibilityStatus;
   joinEligibilityNote?: string;
   captureProvider?: CaptureProviderType;
   dedupKey?: string;
@@ -102,7 +113,8 @@ export class MeetingScheduler {
     private readonly workerManager: WorkerManager,
     private readonly onFallbackDispatch?: (session: MeetingSession) => Promise<void>,
     private readonly botIdentityManager?: BotIdentityManager,
-    private readonly providerRegistry: ProviderRegistry = new ProviderRegistry()
+    private readonly providerRegistry: ProviderRegistry = new ProviderRegistry(),
+    private readonly workerOrchestrator?: WorkerOrchestrator
   ) {}
 
   public async scheduleMeeting(
@@ -155,7 +167,9 @@ export class MeetingScheduler {
       botDisplayName: resolvedBotDisplayName,
       botEmail: input.botEmail,
       botIdentityId: input.botIdentityId,
+      preferredBotIdentityId: input.preferredBotIdentityId,
       identityMode: input.identityMode,
+      eligibilityStatus: input.eligibilityStatus,
       joinEligibilityNote: input.joinEligibilityNote,
       guestEscalationUsed: false,
       captureSource: 'BOT',
@@ -199,7 +213,23 @@ export class MeetingScheduler {
     let dispatchedCount = 0;
 
     try {
+      const ttlSec = Math.max(30, Number(process.env.IDENTITY_RESERVATION_TTL || 180));
+      if (this.workerOrchestrator) {
+        await this.workerOrchestrator.reclaimStaleResources(ttlSec * 1000).catch(() => {});
+      } else {
+        await this.db.reclaimExpiredReservations(ttlSec * 1000).catch(() => {});
+      }
+
       const dueJobs = await this.db.getDueJobs(now.toISOString());
+      const activeGlobalSessions = await this.db.getAllSessions();
+      const LIVE_STATES = new Set(['PREPARING', 'JOINING', 'WAITING_FOR_ADMISSION', 'ADMITTED', 'IN_MEETING', 'RECORDING', 'PARTICIPANTS_LEFT', 'EMPTY_GRACE_PERIOD', 'PARTICIPANT_RETURNED', 'RECONNECTING']);
+      let globalActiveCount = activeGlobalSessions.filter((s) => LIVE_STATES.has(s.state)).length;
+      const rawMaxGlobal = process.env.MAX_GLOBAL_ACTIVE_MEETINGS;
+      const maxGlobalActive =
+        rawMaxGlobal === '0' || rawMaxGlobal?.trim().toLowerCase() === 'unlimited'
+          ? Number.POSITIVE_INFINITY
+          : Math.max(1, Number(rawMaxGlobal || 25));
+
       for (const job of dueJobs) {
         if (job.jobType !== 'DISPATCH') continue;
 
@@ -221,10 +251,37 @@ export class MeetingScheduler {
         const orgPolicy = await this.db.getOrgPolicy(session.orgId);
         const provider = this.providerRegistry.resolveForOrg(session.captureProvider || orgPolicy.defaultCaptureProvider);
 
+        // Enforce configurable global, tenant, and user concurrency limits without silently dropping queued meetings
+        if (globalActiveCount >= maxGlobalActive) {
+          await this.db.updateSessionIdentityAllocation(session.id, {
+            joinEligibilityNote: 'Queued: waiting for global active meeting capacity.',
+          });
+          continue;
+        }
+        const maxUserActive = orgPolicy.maxActiveMeetingsPerUser ?? Number(process.env.MAX_ACTIVE_MEETINGS_PER_USER || 3);
+        const maxTenantActive = orgPolicy.maxActiveMeetingsPerTenant ?? Number(process.env.MAX_ACTIVE_MEETINGS_PER_TENANT || 10);
+        const userActiveCount = await this.db.countActiveSessionsByUser(session.createdBy, session.orgId);
+        if (userActiveCount >= maxUserActive) {
+          await this.db.updateSessionIdentityAllocation(session.id, {
+            joinEligibilityNote: `Queued: user active limit reached (${userActiveCount}/${maxUserActive}).`,
+          });
+          continue;
+        }
+        const tenantActiveCount = activeGlobalSessions.filter(
+          (s) => s.orgId === session.orgId && LIVE_STATES.has(s.state)
+        ).length;
+        if (tenantActiveCount >= maxTenantActive) {
+          await this.db.updateSessionIdentityAllocation(session.id, {
+            joinEligibilityNote: `Queued: tenant capacity limit reached (${tenantActiveCount}/${maxTenantActive}).`,
+          });
+          continue;
+        }
+
         let preferredWorkerId: string | undefined;
         let selectedBotIdentityId: string | undefined = session.botIdentityId;
         let selectedBotRecord = selectedBotIdentityId ? await this.db.getBotIdentityById(selectedBotIdentityId) : null;
         let selectedIdentityMode: BotIdentityMode = session.identityMode || 'BLOCKED_AUTH_REQUIRED';
+        let selectedEligibility: MeetingEligibilityStatus = session.eligibilityStatus || 'ACCESS_UNVERIFIED';
         let effectiveDisplayName = session.botDisplayName;
         let eligibilityNote = session.joinEligibilityNote;
 
@@ -238,12 +295,15 @@ export class MeetingScheduler {
                 b.platform === session.provider &&
                 b.authStatus === 'VALID' &&
                 b.isEnabled &&
+                (!b.organizationId || b.organizationId === session.orgId) &&
+                (!b.ownerUserId || b.ownerUserId === session.createdBy) &&
                 (b.activeSessionCount ?? (b.activeSessionId ? 1 : 0)) <
                   (b.profileDir ? 1 : (b.maxConcurrentSessions ?? 1))
             );
             if (pinned) {
               selectedBotRecord = pinned;
               preferredWorkerId = pinned.assignedWorkerId;
+              selectedEligibility = 'ELIGIBLE';
               effectiveDisplayName = pinned.displayName;
             } else {
               selectedBotIdentityId = undefined;
@@ -264,6 +324,9 @@ export class MeetingScheduler {
             const decision = selectJoinIdentityPolicy({
               provider: session.provider,
               employeeFirstName,
+              ownerUserId: session.createdBy,
+              organizationId: session.orgId,
+              preferredBotIdentityId: session.preferredBotIdentityId,
               botIdentities: allIdentities,
               workers: allWorkers,
               guestModeAllowed: isGuestModeAllowedForPolicy(orgPolicy),
@@ -272,6 +335,7 @@ export class MeetingScheduler {
               strategy: orgPolicy.joinStrategy,
             });
             selectedIdentityMode = decision.mode;
+            selectedEligibility = decision.eligibilityStatus;
             selectedBotIdentityId = decision.botIdentity?.id;
             selectedBotRecord = decision.botIdentity || null;
             preferredWorkerId = decision.preferredWorkerId;
@@ -281,14 +345,35 @@ export class MeetingScheduler {
               effectiveDisplayName = decision.botDisplayName;
             }
             eligibilityNote = decision.reason;
+
+            // Wait cleanly in queue when all of this user's eligible bot identities are temporarily BUSY
+            if (selectedIdentityMode === 'BLOCKED_AUTH_REQUIRED') {
+              const userEligibleTotal = allIdentities.filter(
+                (b) =>
+                  b.platform === session.provider &&
+                  b.isEnabled &&
+                  b.authStatus === 'VALID' &&
+                  (!b.organizationId || b.organizationId === session.orgId) &&
+                  (!b.ownerUserId || b.ownerUserId === session.createdBy)
+              ).length;
+              if (userEligibleTotal > 0) {
+                await this.db.updateSessionIdentityAllocation(session.id, {
+                  joinEligibilityNote: 'Queued: waiting for one of your connected bot identities to become free.',
+                  eligibilityStatus: 'ACCESS_UNVERIFIED',
+                });
+                continue;
+              }
+            }
           }
         } else if (!this.botIdentityManager) {
-          // Legacy scheduler-only unit tests construct MeetingScheduler without BotIdentityManager
           selectedIdentityMode = 'GUEST_BEST_EFFORT';
+          selectedEligibility = 'HOST_ADMISSION_REQUIRED';
         } else if (!orgPolicy.allowGuestFallback) {
           selectedIdentityMode = 'BLOCKED_AUTH_REQUIRED';
+          selectedEligibility = 'INELIGIBLE';
         } else {
           selectedIdentityMode = 'GUEST_BEST_EFFORT';
+          selectedEligibility = 'HOST_ADMISSION_REQUIRED';
         }
 
         if (selectedIdentityMode === 'BLOCKED_AUTH_REQUIRED') {
@@ -305,16 +390,40 @@ export class MeetingScheduler {
           !preferredWorkerId && typeof job.payload?.previousWorkerId === 'string'
             ? String(job.payload.previousWorkerId)
             : undefined;
+        const strictPin = Boolean(selectedBotRecord?.profileDir && selectedBotRecord?.assignedWorkerId);
         const reservation = needsLocalWorker
-          ? await this.workerManager.reserveWorker(session.id, preferredWorkerId, excludeWorkerId)
+          ? this.workerOrchestrator
+            ? await this.workerOrchestrator.reserveWorkerSlot({
+                meetingId: session.id,
+                botIdentityId: selectedBotIdentityId,
+                preferredWorkerId,
+                excludeWorkerId,
+                strictWorkerPinning: strictPin,
+              })
+            : await this.workerManager.reserveWorker(session.id, preferredWorkerId, excludeWorkerId, strictPin)
           : { workerId: `${provider.name.toLowerCase()}-cloud`, fencingToken: Date.now(), endpointUrl: '' };
         if (!reservation) {
+          await this.db.updateSessionIdentityAllocation(session.id, {
+            joinEligibilityNote: 'Queued: waiting for an available Docker bot worker slot.',
+          });
+          eventBus.publish({
+            type: 'WORKER_CAPACITY_QUEUED',
+            meetingId: session.id,
+            orgId: session.orgId,
+            state: 'QUEUED',
+            message: 'All worker slots are currently occupied; meeting remains queued.',
+            timestamp: new Date().toISOString(),
+          });
           continue;
         }
 
         let dispatchStorageState: Record<string, unknown> | undefined;
         if (this.botIdentityManager && selectedIdentityMode === 'DEDICATED_ACCOUNT' && selectedBotIdentityId) {
-          const leased = await this.botIdentityManager.claimLease(selectedBotIdentityId, session.id);
+          const leased = await this.db.claimBotIdentityLease(selectedBotIdentityId, session.id, {
+            workerId: reservation.workerId,
+            ttlSeconds: ttlSec,
+            idempotencyKey: job.idempotencyKey,
+          });
           if (leased) {
             dispatchStorageState =
               (await this.botIdentityManager.getDecryptedStorageStateForDispatch(selectedBotIdentityId, session.id)) ||
@@ -326,7 +435,13 @@ export class MeetingScheduler {
             !selectedBotRecord?.profileDir;
           if (!leased || (needsLocalWorker && requiresCookieBlob && !dispatchStorageState)) {
             await this.botIdentityManager.releaseLeaseBySession(session.id);
-            if (needsLocalWorker) await this.workerManager.releaseWorker(reservation.workerId, session.id);
+            if (needsLocalWorker) {
+              if (this.workerOrchestrator) {
+                await this.workerOrchestrator.releaseWorkerSlot(reservation.workerId, session.id, 'FAILED', 'BOT_CREDENTIALS_UNAVAILABLE');
+              } else {
+                await this.workerManager.releaseWorker(reservation.workerId, session.id);
+              }
+            }
             const reason = 'Dedicated bot identity lease or credentials unavailable; refusing silent guest downgrade.';
             await this.db.upsertJob({ ...job, status: 'FAILED', lastError: reason, updatedAt: new Date().toISOString() });
             await this.db.transitionMeetingState(session.id, 'AUTHENTICATION_REQUIRED', 'BOT_CREDENTIALS_UNAVAILABLE', 'scheduler', {
@@ -335,11 +450,13 @@ export class MeetingScheduler {
             });
             continue;
           }
+          await this.db.updateReservationState(session.id, 'PROVISIONING').catch(() => {});
         }
 
         await this.db.updateSessionIdentityAllocation(session.id, {
           botIdentityId: selectedBotIdentityId,
           identityMode: selectedIdentityMode,
+          eligibilityStatus: selectedEligibility,
           joinEligibilityNote: eligibilityNote,
           botDisplayName: effectiveDisplayName,
         });
@@ -384,6 +501,13 @@ export class MeetingScheduler {
             joinAt: session.scheduledAt,
           });
 
+          if (this.botIdentityManager && selectedBotIdentityId) {
+            await this.db.updateReservationState(session.id, 'JOINING').catch(() => {});
+          }
+          if (this.workerOrchestrator) {
+            await this.workerOrchestrator.markExecutionRunning(session.id).catch(() => {});
+          }
+
           await this.db.transitionMeetingState(session.id, 'JOINING', 'BOT_DISPATCHED', 'scheduler', {
             actualDispatchAt: dispatchTs.toISOString(),
             dispatchDelayMs,
@@ -401,9 +525,16 @@ export class MeetingScheduler {
             fencingToken: reservation.fencingToken,
             updatedAt: new Date().toISOString(),
           });
+          globalActiveCount++;
           dispatchedCount++;
         } catch (err: any) {
-          if (needsLocalWorker) await this.workerManager.releaseWorker(reservation.workerId, session.id);
+          if (needsLocalWorker) {
+            if (this.workerOrchestrator) {
+              await this.workerOrchestrator.releaseWorkerSlot(reservation.workerId, session.id, 'FAILED', err.message);
+            } else {
+              await this.workerManager.releaseWorker(reservation.workerId, session.id);
+            }
+          }
           await this.botIdentityManager?.releaseLeaseBySession(session.id);
 
           if (session.provider === 'GOOGLE_MEET' && this.onFallbackDispatch) {
@@ -411,9 +542,23 @@ export class MeetingScheduler {
               actualDispatchAt: dispatchTs.toISOString(),
               dispatchDelayMs,
             });
-            await this.onFallbackDispatch(session);
-            await this.db.upsertJob({ ...job, status: 'COMPLETED', updatedAt: new Date().toISOString() });
-            dispatchedCount++;
+            try {
+              await this.onFallbackDispatch(session);
+              await this.db.upsertJob({ ...job, status: 'COMPLETED', updatedAt: new Date().toISOString() });
+              globalActiveCount++;
+              dispatchedCount++;
+            } catch (fbErr: any) {
+              await this.db.upsertJob({
+                ...job,
+                status: 'FAILED',
+                lastError: fbErr?.message || err.message,
+                updatedAt: new Date().toISOString(),
+              });
+              await this.db.transitionMeetingState(session.id, 'JOIN_FAILED', 'BOT_FALLBACK_FAILED', 'scheduler', {
+                errorCode: 'JOIN_FAILED',
+                errorMessage: fbErr?.message || err.message,
+              });
+            }
           } else {
             const nextAttempts = job.attempts + 1;
             const exhausted = nextAttempts >= job.maxAttempts;
@@ -438,11 +583,34 @@ export class MeetingScheduler {
           }
         }
       }
+      await this.prewarmUpcomingMeetings(now).catch(() => {});
     } finally {
       this.isTicking = false;
     }
 
     return dispatchedCount;
+  }
+
+  /**
+   * Lookahead pre-warming: ensures enough dynamic workers are warmed ahead of upcoming
+   * scheduled meetings so Chrome + PulseAudio containers are ready before start time.
+   */
+  public async prewarmUpcomingMeetings(now: Date = new Date()): Promise<number> {
+    if (!this.workerOrchestrator) return 0;
+    const cfg = getOrchestratorConfig();
+    if (cfg.mode === 'pool') return 0;
+
+    const horizonIso = new Date(now.getTime() + cfg.prewarmLeadSeconds * 1000).toISOString();
+    const upcomingJobs = await this.db.getDueJobs(horizonIso);
+    const activeAhead = [];
+    for (const j of upcomingJobs) {
+      if (j.jobType !== 'DISPATCH') continue;
+      const s = await this.db.getSessionById(j.meetingId);
+      if (s && (s.state === 'SCHEDULED' || s.state === 'QUEUED')) {
+        activeAhead.push(s.id);
+      }
+    }
+    return this.workerOrchestrator.ensureCapacityForDemand(activeAhead.length);
   }
 
   public start(intervalMs: number = 5000): void {

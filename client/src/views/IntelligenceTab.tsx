@@ -1,20 +1,26 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Volume2,
-  AlertCircle,
-  Copy,
-  Edit3,
-  Save,
-  Check,
-  Search,
-  Play,
-  RotateCw,
-} from 'lucide-react';
-import { MeetingSummary, TranscriptSegment, formatTime } from '../types/meeting';
+  ActionItem,
+  MeetingBookmarkRecord,
+  MeetingParticipant,
+  MeetingSummary,
+  RecordingManifest,
+  SpeakerMappingRecord,
+  SummaryTemplateType,
+  TranscriptSegment,
+} from '../types/meeting';
+import { MeetingHeader, PdfExportOptions } from '../components/workspace/MeetingHeader';
+import { MeetingOverviewView } from '../components/workspace/MeetingOverviewView';
+import { MeetingTranscriptView } from '../components/workspace/MeetingTranscriptView';
+import { MeetingRecordingWorkspace } from '../components/workspace/MeetingRecordingWorkspace';
 
 interface IntelligenceTabProps {
   selectedMeeting: MeetingSummary | null;
   segments: TranscriptSegment[];
+  participants: MeetingParticipant[];
+  speakerMappings: SpeakerMappingRecord[];
+  bookmarks: MeetingBookmarkRecord[];
+  manifest: RecordingManifest | null;
   detailSubtab: 'summary' | 'transcript' | 'recording';
   setDetailSubtab: (subtab: 'summary' | 'transcript' | 'recording') => void;
   transcriptSearch: string;
@@ -29,16 +35,111 @@ interface IntelligenceTabProps {
   editedSegmentText: string;
   setEditedSegmentText: (val: string) => void;
   savingSegment: boolean;
-  onSaveSegment: (meetingId: string, segmentIndex: number) => void;
-  copiedTranscript: boolean;
-  onCopyTranscript: () => void;
-  onRetryFinalization: (meetingId: string) => void;
+  onSaveSegment: (meetingId: string, segmentIndex: number) => Promise<void>;
+  onUpdateTitle: (meetingId: string, newTitle: string) => Promise<boolean>;
+  onDownloadPdf: (meetingId: string, options: PdfExportOptions) => Promise<void>;
+  exportingPdf: boolean;
+  exportError: string | null;
+  onClearExportError: () => void;
+  onRetryFinalization: (meetingId: string, template: SummaryTemplateType) => Promise<void>;
+  retrying: boolean;
+  onUpdateActionItem: (
+    meetingId: string,
+    itemIndex: number,
+    item: ActionItem,
+    updates: Partial<ActionItem>
+  ) => Promise<void>;
+  onAddActionItem: (
+    meetingId: string,
+    newItem: { task: string; owner: string; deadline?: string; priority?: 'LOW' | 'MEDIUM' | 'HIGH' }
+  ) => Promise<boolean>;
+  updatingActionKey: string | null;
+  onUpdateSpeaker: (
+    meetingId: string,
+    speakerId: string,
+    payload: { canonicalName: string; participantId?: string }
+  ) => Promise<boolean>;
+  onMergeSpeakers: (
+    meetingId: string,
+    sourceSpeakerId: string,
+    targetSpeakerId: string
+  ) => Promise<boolean>;
+  onAddBookmark: (
+    meetingId: string,
+    timestampSec: number,
+    label: string,
+    segmentIndex?: number
+  ) => Promise<boolean>;
+  onDeleteBookmark: (meetingId: string, bookmarkId: string) => Promise<void>;
   loading: boolean;
+  loadingTranscript: boolean;
+  transcriptError: string | null;
+}
+
+function normalizeWords(s: string): string[] {
+  return s.toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu, ' ').trim().split(/\s+/).filter(Boolean);
+}
+
+/**
+ * Fallback parser so legacy meetings with flattened "[Speaker] ..." transcripts render cleanly
+ * as speaker-badged cards even when transcriptSegments is empty.
+ */
+function parseFallbackTranscriptTurns(raw: string): TranscriptSegment[] {
+  const split = (raw || '').trim().replace(/\s+(?=\[[^\]\n]{1,50}\]\s+)/g, '\n');
+  const lines = split.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const turns: Array<{ speaker: string; text: string }> = [];
+
+  for (const line of lines) {
+    const match = line.match(/^\[([^\]]{1,50})\]\s*(.+)$/);
+    if (!match) continue;
+    const speaker = match[1].trim();
+    const text = match[2].trim();
+    const cw = normalizeWords(text);
+    if (cw.length === 0) continue;
+
+    let merged = false;
+    for (let i = turns.length - 1; i >= Math.max(0, turns.length - 24); i--) {
+      const prev = turns[i];
+      if (prev.speaker.toLowerCase() !== speaker.toLowerCase()) continue;
+      const pw = normalizeWords(prev.text);
+      const isAdjacent = turns.length - i <= 6;
+      if (pw.length >= cw.length && (cw.length >= 2 || isAdjacent) && cw.every((w, j) => pw[j] === w)) {
+        merged = true;
+        break;
+      }
+      let shared = 0;
+      while (shared < Math.min(pw.length, cw.length) && pw[shared] === cw[shared]) shared++;
+      const req = pw.length <= 2 ? 1 : Math.max(2, Math.floor(pw.length * 0.65));
+      if (shared >= req && cw.length >= pw.length - 1) {
+        prev.text = text;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      turns.push({ speaker, text });
+    }
+  }
+
+  return turns.map((t, idx) => ({
+    segmentIndex: idx,
+    start: idx * 5,
+    end: idx * 5 + 5,
+    startTimeSec: idx * 5,
+    endTimeSec: idx * 5 + 5,
+    speakerId: t.speaker.toLowerCase().replace(/\s+/g, '_'),
+    speakerName: t.speaker,
+    text: t.text,
+  }));
 }
 
 export const IntelligenceTab: React.FC<IntelligenceTabProps> = ({
   selectedMeeting,
   segments,
+  participants,
+  speakerMappings,
+  bookmarks,
+  manifest,
   detailSubtab,
   setDetailSubtab,
   transcriptSearch,
@@ -54,355 +155,147 @@ export const IntelligenceTab: React.FC<IntelligenceTabProps> = ({
   setEditedSegmentText,
   savingSegment,
   onSaveSegment,
-  copiedTranscript,
-  onCopyTranscript,
+  onUpdateTitle,
+  onDownloadPdf,
+  exportingPdf,
+  exportError,
+  onClearExportError,
   onRetryFinalization,
+  retrying,
+  onUpdateActionItem,
+  onAddActionItem,
+  updatingActionKey,
+  onUpdateSpeaker,
+  onMergeSpeakers,
+  onAddBookmark,
+  onDeleteBookmark,
   loading,
+  loadingTranscript,
+  transcriptError,
 }) => {
+  const [speakerFilter, setSpeakerFilter] = useState<string>('all');
+  const [pendingSeekSec, setPendingSeekSec] = useState<number | null>(null);
+
+  useEffect(() => {
+    setSpeakerFilter('all');
+    setPendingSeekSec(null);
+  }, [selectedMeeting?.id]);
+
+  const effectiveSegments = useMemo(() => {
+    if (segments.length > 0) return segments;
+    return selectedMeeting?.rawTranscript ? parseFallbackTranscriptTurns(selectedMeeting.rawTranscript) : [];
+  }, [segments, selectedMeeting?.rawTranscript]);
+
+  const effectiveParticipants = useMemo(() => {
+    if (participants.length > 0) return participants;
+    return selectedMeeting?.participants || [];
+  }, [participants, selectedMeeting?.participants]);
+
+  const effectiveMappings = useMemo(() => {
+    if (speakerMappings.length > 0) return speakerMappings;
+    return selectedMeeting?.speakerMappings || [];
+  }, [speakerMappings, selectedMeeting?.speakerMappings]);
+
+  const effectiveBookmarks = useMemo(() => {
+    if (bookmarks.length > 0) return bookmarks;
+    return selectedMeeting?.bookmarks || [];
+  }, [bookmarks, selectedMeeting?.bookmarks]);
+
   if (!selectedMeeting) {
     return (
       <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center shadow-sm">
-        <p className="text-sm text-slate-500">No meeting selected. Select a meeting from the Meetings tab.</p>
+        <p className="text-sm text-slate-500">
+          {loading
+            ? 'Loading meeting intelligence...'
+            : 'No meeting selected. Select a meeting from the Meetings tab.'}
+        </p>
       </div>
     );
   }
 
-  const summary = selectedMeeting.structuredSummary;
-  const isAudioSilent = selectedMeeting.audioQualityState === 'AUDIO_SILENT';
+  const handleSeekToTimestamp = (seconds: number) => {
+    setPendingSeekSec(seconds);
+    setDetailSubtab('recording');
+  };
 
-  const filteredSegments = segments.filter((s) => {
-    if (!transcriptSearch) return true;
-    const q = transcriptSearch.toLowerCase();
-    return s.text.toLowerCase().includes(q) || (s.speakerName && s.speakerName.toLowerCase().includes(q));
-  });
+  const handleJumpToSpeaker = (speakerNameOrId: string) => {
+    setSpeakerFilter(speakerNameOrId);
+    setDetailSubtab('transcript');
+  };
 
   return (
     <div className="space-y-6">
-      {/* Meeting Header Card */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-4">
-          <div>
-            <div className="flex items-center gap-2 mb-1">
-              <span className="text-xs px-2 py-0.5 rounded font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                {selectedMeeting.platform}
-              </span>
-              <span className="text-xs px-2 py-0.5 rounded-full font-bold bg-emerald-100 text-emerald-800">
-                {selectedMeeting.lifecycleState || selectedMeeting.status}
-              </span>
-              <span className="text-xs text-slate-400 font-mono">{selectedMeeting.id}</span>
-            </div>
-            <h2 className="text-xl font-bold text-slate-900">{selectedMeeting.meetingTitle}</h2>
-            <p className="text-xs text-slate-500 font-mono mt-0.5">{selectedMeeting.meetingUrl}</p>
-          </div>
+      <MeetingHeader
+        selectedMeeting={selectedMeeting}
+        segments={effectiveSegments}
+        participants={effectiveParticipants}
+        manifest={manifest}
+        detailSubtab={detailSubtab}
+        setDetailSubtab={setDetailSubtab}
+        onUpdateTitle={onUpdateTitle}
+        onDownloadPdf={onDownloadPdf}
+        exportingPdf={exportingPdf}
+        exportError={exportError}
+        onClearExportError={onClearExportError}
+        onRetryFinalization={onRetryFinalization}
+        retrying={retrying}
+      />
 
-          <div className="flex items-center gap-2">
-            <button
-              onClick={onCopyTranscript}
-              className="px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors"
-            >
-              {copiedTranscript ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedTranscript ? 'Copied' : 'Copy Transcript'}
-            </button>
-
-            {selectedMeeting.rawTranscript && (
-              <button
-                onClick={() => onRetryFinalization(selectedMeeting.id)}
-                disabled={loading}
-                className="px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 flex items-center gap-1.5 transition-colors"
-                title="Re-run DeepSeek grounded intelligence on transcript"
-              >
-                <RotateCw className="w-3.5 h-3.5" />
-                Re-Summarize
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Subtabs Navigation */}
-        <div className="flex space-x-2 pt-4">
-          <button
-            onClick={() => setDetailSubtab('summary')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${
-              detailSubtab === 'summary'
-                ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-100'
-                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
-          >
-            Executive Summary & MoM
-          </button>
-          <button
-            onClick={() => setDetailSubtab('transcript')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${
-              detailSubtab === 'transcript'
-                ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-100'
-                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
-          >
-            Diarized Transcript ({segments.length || 0})
-          </button>
-          <button
-            onClick={() => setDetailSubtab('recording')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${
-              detailSubtab === 'recording'
-                ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-100'
-                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
-          >
-            Media Recording & Diagnostics
-          </button>
-        </div>
-      </div>
-
-      {/* Audio Quality Alert if silence was detected */}
-      {isAudioSilent && (
-        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-3">
-          <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
-          <div>
-            <h4 className="font-bold">Audio Track Silence Warning</h4>
-            <p className="mt-0.5">
-              {selectedMeeting.audioQualityReason ||
-                'The audio captured from this meeting was pure digital silence (RMS <= -65 dBFS). This occurs when remote audio in headless Chrome fails to output to the PulseAudio sink or when the meeting had no spoken audio.'}
-            </p>
-          </div>
-        </div>
-      )}
-
-      {/* Subtab 1: Executive Summary */}
       {detailSubtab === 'summary' && (
-        <div className="space-y-6">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
-            <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider mb-2">Executive Summary</h3>
-            <p className="text-sm text-slate-700 leading-relaxed whitespace-pre-line">
-              {summary?.executiveSummary || 'No summary generated yet.'}
-            </p>
-          </div>
-
-          {/* Key Decisions */}
-          {summary?.keyDecisions && summary.keyDecisions.length > 0 && (
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
-              <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider mb-3">Key Decisions</h3>
-              <ul className="space-y-2">
-                {summary.keyDecisions.map((dec, idx) => {
-                  const text = typeof dec === 'string' ? dec : dec.decision;
-                  return (
-                    <li key={idx} className="flex items-start gap-2 text-sm text-slate-800">
-                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-600 mt-2 flex-shrink-0"></span>
-                      <span>{text}</span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          )}
-
-          {/* Action Items */}
-          {summary?.actionItems && summary.actionItems.length > 0 && (
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
-              <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider mb-3">Action Items</h3>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-xs text-slate-400 uppercase">
-                      <th className="py-2 px-3">Task</th>
-                      <th className="py-2 px-3">Owner</th>
-                      <th className="py-2 px-3">Deadline</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {summary.actionItems.map((item, idx) => (
-                      <tr key={idx}>
-                        <td className="py-2.5 px-3 font-medium text-slate-900">{item.task}</td>
-                        <td className="py-2.5 px-3 text-slate-600 font-semibold">{item.owner}</td>
-                        <td className="py-2.5 px-3 text-slate-500 font-mono text-xs">{item.deadline || '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-        </div>
+        <MeetingOverviewView
+          selectedMeeting={selectedMeeting}
+          speakerMappings={effectiveMappings}
+          onSeekToTimestamp={handleSeekToTimestamp}
+          onJumpToSpeaker={handleJumpToSpeaker}
+          onUpdateActionItem={onUpdateActionItem}
+          onAddActionItem={onAddActionItem}
+          updatingActionKey={updatingActionKey}
+        />
       )}
 
-      {/* Subtab 2: Diarized Transcript */}
       {detailSubtab === 'transcript' && (
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider">
-              Diarized Segments ({filteredSegments.length})
-            </h3>
-            <div className="relative w-64">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                placeholder="Search transcript..."
-                value={transcriptSearch}
-                onChange={(e) => setTranscriptSearch(e.target.value)}
-                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-indigo-600"
-              />
-            </div>
-          </div>
-
-          <div className="space-y-3 max-h-[500px] overflow-y-auto pr-2">
-            {filteredSegments.length === 0 ? (
-              <p className="text-sm text-slate-400 text-center py-8">
-                {selectedMeeting.rawTranscript
-                  ? selectedMeeting.rawTranscript
-                  : 'No transcript segments recorded.'}
-              </p>
-            ) : (
-              filteredSegments.map((seg) => {
-                const isEditing = editingSegmentIndex === seg.segmentIndex;
-                const timeStr = formatTime(seg.startTimeSec ?? seg.start ?? 0);
-
-                return (
-                  <div
-                    key={seg.segmentIndex}
-                    className="p-3.5 rounded-xl border border-slate-100 hover:border-slate-200 bg-slate-50/50 space-y-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-xs text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
-                          {seg.speakerName || seg.speakerId || 'Speaker'}
-                        </span>
-                        <button
-                          onClick={() => {
-                            if (mediaRef.current) {
-                              mediaRef.current.currentTime = seg.startTimeSec ?? seg.start ?? 0;
-                              mediaRef.current.play();
-                            }
-                          }}
-                          className="text-[11px] font-mono text-slate-400 hover:text-indigo-600 flex items-center gap-1"
-                        >
-                          <Play className="w-2.5 h-2.5" /> {timeStr}
-                        </button>
-                      </div>
-
-                      <button
-                        onClick={() => {
-                          if (isEditing) {
-                            setEditingSegmentIndex(null);
-                          } else {
-                            setEditingSegmentIndex(seg.segmentIndex);
-                            setEditedSpeakerName(seg.speakerName || seg.speakerId);
-                            setEditedSegmentText(seg.text);
-                          }
-                        }}
-                        className="text-xs text-slate-400 hover:text-indigo-600 p-1 rounded"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    {isEditing ? (
-                      <div className="space-y-2 pt-1">
-                        <input
-                          type="text"
-                          value={editedSpeakerName}
-                          onChange={(e) => setEditedSpeakerName(e.target.value)}
-                          placeholder="Speaker name"
-                          className="w-full text-xs px-2.5 py-1.5 rounded border border-slate-300 font-semibold text-slate-800"
-                        />
-                        <textarea
-                          rows={2}
-                          value={editedSegmentText}
-                          onChange={(e) => setEditedSegmentText(e.target.value)}
-                          className="w-full text-xs p-2.5 rounded border border-slate-300 text-slate-800 focus:outline-none"
-                        />
-                        <div className="flex justify-end gap-2">
-                          <button
-                            onClick={() => setEditingSegmentIndex(null)}
-                            className="text-xs px-2.5 py-1 rounded bg-slate-100 text-slate-600"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            onClick={() => onSaveSegment(selectedMeeting.id, seg.segmentIndex)}
-                            disabled={savingSegment}
-                            className="text-xs px-3 py-1 rounded bg-indigo-600 text-white font-semibold flex items-center gap-1"
-                          >
-                            <Save className="w-3 h-3" /> Save
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <p className="text-sm text-slate-800 leading-relaxed">{seg.text}</p>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
+        <MeetingTranscriptView
+          selectedMeeting={selectedMeeting}
+          segments={effectiveSegments}
+          participants={effectiveParticipants}
+          speakerMappings={effectiveMappings}
+          bookmarks={effectiveBookmarks}
+          transcriptSearch={transcriptSearch}
+          setTranscriptSearch={setTranscriptSearch}
+          speakerFilter={speakerFilter}
+          setSpeakerFilter={setSpeakerFilter}
+          editingSegmentIndex={editingSegmentIndex}
+          setEditingSegmentIndex={setEditingSegmentIndex}
+          editedSpeakerName={editedSpeakerName}
+          setEditedSpeakerName={setEditedSpeakerName}
+          editedSegmentText={editedSegmentText}
+          setEditedSegmentText={setEditedSegmentText}
+          savingSegment={savingSegment}
+          onSaveSegment={onSaveSegment}
+          onUpdateSpeaker={onUpdateSpeaker}
+          onMergeSpeakers={onMergeSpeakers}
+          onAddBookmark={onAddBookmark}
+          onSeekToTimestamp={handleSeekToTimestamp}
+          loadingTranscript={loadingTranscript}
+          transcriptError={transcriptError}
+        />
       )}
 
-      {/* Subtab 3: Media Recording & Diagnostics */}
       {detailSubtab === 'recording' && (
-        <div className="space-y-6">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
-            <h3 className="text-sm font-bold text-slate-900 uppercase tracking-wider mb-4">
-              Synchronized Playback Player
-            </h3>
-
-            {selectedMeeting.videoUrl ? (
-              <div className="space-y-4 max-w-3xl mx-auto">
-                <div className="rounded-xl overflow-hidden bg-black aspect-video shadow-inner">
-                  <video
-                    ref={mediaRef as any}
-                    controls
-                    src={selectedMeeting.videoUrl}
-                    className="w-full h-full"
-                  />
-                </div>
-                {selectedMeeting.audioUrl && (
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
-                      <Volume2 className="w-4 h-4 text-indigo-600" />
-                      <span>Dedicated Audio Track (MP3)</span>
-                    </div>
-                    <audio controls src={selectedMeeting.audioUrl} className="h-8 max-w-xs" />
-                  </div>
-                )}
-              </div>
-            ) : selectedMeeting.audioUrl ? (
-              <div className="p-6 rounded-xl bg-slate-50 border border-slate-200 max-w-xl mx-auto text-center space-y-4">
-                <Volume2 className="w-12 h-12 text-indigo-600 mx-auto" />
-                <p className="text-sm font-semibold text-slate-800">Direct Audio Track Playback</p>
-                <audio
-                  ref={mediaRef as any}
-                  controls
-                  src={selectedMeeting.audioUrl}
-                  className="w-full"
-                />
-              </div>
-            ) : (
-              <p className="text-sm text-slate-400 text-center py-8">
-                No video or audio media file available for this meeting session.
-              </p>
-            )}
-
-            {/* Speed Controls */}
-            {(selectedMeeting.videoUrl || selectedMeeting.audioUrl) && (
-              <div className="flex items-center justify-center gap-2 mt-4 text-xs font-semibold text-slate-600">
-                <span>Speed:</span>
-                {[0.75, 1, 1.25, 1.5, 2].map((speed) => (
-                  <button
-                    key={speed}
-                    onClick={() => {
-                      setPlaybackSpeed(speed);
-                      if (mediaRef.current) mediaRef.current.playbackRate = speed;
-                    }}
-                    className={`px-2 py-1 rounded ${
-                      playbackSpeed === speed ? 'bg-indigo-600 text-white' : 'bg-slate-100 hover:bg-slate-200'
-                    }`}
-                  >
-                    {speed}x
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
+        <MeetingRecordingWorkspace
+          selectedMeeting={selectedMeeting}
+          segments={effectiveSegments}
+          speakerMappings={effectiveMappings}
+          manifest={manifest}
+          bookmarks={effectiveBookmarks}
+          mediaRef={mediaRef}
+          playbackSpeed={playbackSpeed}
+          setPlaybackSpeed={setPlaybackSpeed}
+          pendingSeekSec={pendingSeekSec}
+          onConsumePendingSeek={() => setPendingSeekSec(null)}
+          onAddBookmark={onAddBookmark}
+          onDeleteBookmark={onDeleteBookmark}
+        />
       )}
     </div>
   );

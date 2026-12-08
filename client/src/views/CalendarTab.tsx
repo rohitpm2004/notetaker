@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Calendar,
   RefreshCw,
@@ -10,8 +10,17 @@ import {
   Sliders,
   Unlink,
   Check,
+  FileText,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
-import { WorkerInfo } from '../types/meeting';
+import { MeetingSummary, WorkerInfo } from '../types/meeting';
+import {
+  CalendarCallTab,
+  CalendarTimeWindow,
+  filterAndPaginateCalendarEvents,
+  findLinkedMeetingForEvent,
+} from '../lib/calendarEvents';
 
 interface CalendarConnectionData {
   id: string;
@@ -61,16 +70,28 @@ interface CalendarEventData {
 
 interface CalendarTabProps {
   workers: WorkerInfo[];
+  meetings?: MeetingSummary[];
   onSelectMeeting?: (id: string) => void;
   onSwitchTab?: (tab: any) => void;
 }
 
-export const CalendarTab: React.FC<CalendarTabProps> = ({ workers, onSelectMeeting, onSwitchTab }) => {
+const CALENDAR_PAGE_SIZE = 10;
+
+export const CalendarTab: React.FC<CalendarTabProps> = ({
+  workers,
+  meetings = [],
+  onSelectMeeting,
+  onSwitchTab,
+}) => {
   const [loading, setLoading] = useState(true);
   const [connection, setConnection] = useState<CalendarConnectionData | null>(null);
   const [events, setEvents] = useState<CalendarEventData[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [callTab, setCallTab] = useState<CalendarCallTab>('future');
+  const [futureWindow, setFutureWindow] = useState<CalendarTimeWindow>('all');
+  const [pastWindow, setPastWindow] = useState<CalendarTimeWindow>('all');
+  const [page, setPage] = useState(1);
 
   // Auto-join local settings state (OFF by default until employee opts in)
   const [autoJoinEnabled, setAutoJoinEnabled] = useState(false);
@@ -126,6 +147,24 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({ workers, onSelectMeeti
       window.history.replaceState({}, document.title, window.location.pathname);
     }
   }, []);
+
+  const activeWindow = callTab === 'future' ? futureWindow : pastWindow;
+  const paginatedView = useMemo(
+    () =>
+      filterAndPaginateCalendarEvents(events, {
+        tab: callTab,
+        windowFilter: activeWindow,
+        page,
+        pageSize: CALENDAR_PAGE_SIZE,
+      }),
+    [events, callTab, activeWindow, page]
+  );
+
+  useEffect(() => {
+    if (page !== paginatedView.currentPage) {
+      setPage(paginatedView.currentPage);
+    }
+  }, [page, paginatedView.currentPage]);
 
   const handleConnect = async () => {
     try {
@@ -526,52 +565,169 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({ workers, onSelectMeeti
           )}
         </div>
 
-        {/* Right Column: Upcoming Calendar Meetings Timeline */}
+        {/* Right Column: Synchronized Calendar Calls */}
         <div className="lg:col-span-2 space-y-4">
           <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
               <div>
                 <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                   <Clock className="w-5 h-5 text-indigo-600" />
-                  Upcoming Synchronized Calendar Events
+                  {callTab === 'future' ? 'Future Synchronized Calls' : 'Past Synchronized Calls'}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Showing detected meetings within lookahead window. Times displayed in your local timezone.
+                  {callTab === 'future'
+                    ? 'Showing upcoming and live meetings sorted soonest first (up to 100 days). Times displayed in your local timezone.'
+                    : 'Showing completed meetings sorted newest first. Open any recorded call directly in Intelligence.'}
                 </p>
               </div>
-              <span className="text-xs font-semibold bg-slate-100 text-slate-600 px-2.5 py-1 rounded-full">
-                {events.length} Events Synced
+              <span className="text-xs font-semibold bg-slate-100 text-slate-600 px-2.5 py-1 rounded-full self-start sm:self-center">
+                {paginatedView.filteredCount} {callTab === 'future' ? 'Future' : 'Past'} Calls
               </span>
+            </div>
+
+            {/* Two Tabs (Future vs Past) + Time Slot Filter */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 mb-2 border-b border-slate-100">
+              <div role="tablist" aria-label="Calendar call timeframe" className="inline-flex rounded-xl bg-slate-100 p-1 self-start">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={callTab === 'future'}
+                  onClick={() => {
+                    setCallTab('future');
+                    setPage(1);
+                  }}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                    callTab === 'future'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Future Calls
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] ${
+                      callTab === 'future' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {paginatedView.futureCount}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={callTab === 'past'}
+                  onClick={() => {
+                    setCallTab('past');
+                    setPage(1);
+                  }}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                    callTab === 'past'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Past Calls
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] ${
+                      callTab === 'past' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {paginatedView.pastCount}
+                  </span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Time Slot:</span>
+                {callTab === 'future' ? (
+                  <select
+                    aria-label="Future time slot filter"
+                    value={futureWindow}
+                    onChange={(e) => {
+                      setFutureWindow(e.target.value as CalendarTimeWindow);
+                      setPage(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+                  >
+                    <option value="all">All Future (Next 100 Days)</option>
+                    <option value="10d">Next 10 Days</option>
+                    <option value="30d">Next 30 Days</option>
+                  </select>
+                ) : (
+                  <select
+                    aria-label="Past time slot filter"
+                    value={pastWindow}
+                    onChange={(e) => {
+                      setPastWindow(e.target.value as CalendarTimeWindow);
+                      setPage(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+                  >
+                    <option value="all">All Past Calls</option>
+                    <option value="10d">Last 10 Days</option>
+                    <option value="30d">Last 30 Days</option>
+                  </select>
+                )}
+              </div>
             </div>
 
             {loading ? (
               <div className="py-12 text-center text-slate-400 text-sm">Loading synchronized calendar events...</div>
-            ) : events.length === 0 ? (
-              <div className="py-12 text-center space-y-2">
+            ) : paginatedView.pageItems.length === 0 ? (
+              <div className="py-12 text-center space-y-2.5">
                 <Calendar className="w-10 h-10 text-slate-300 mx-auto" />
-                <div className="text-sm font-semibold text-slate-700">No Upcoming Calendar Events Found</div>
+                <div className="text-sm font-semibold text-slate-700">
+                  {callTab === 'future' ? 'No Upcoming Calls Found' : 'No Past Calls Found'}
+                </div>
                 <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                  {connection
-                    ? 'Your connected calendar has no upcoming meetings with video links. Try adding an event with Google Meet to test!'
-                    : 'Connect your Google Calendar above to populate your upcoming meeting schedule.'}
+                  {!connection
+                    ? 'Connect your Google Calendar above to populate your meeting schedule.'
+                    : callTab === 'future'
+                    ? 'No upcoming meetings match this time window.'
+                    : 'No past meetings match this time window.'}
                 </p>
+                {connection && callTab === 'future' && paginatedView.pastCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCallTab('past');
+                      setPage(1);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors cursor-pointer"
+                  >
+                    View Past Calls ({paginatedView.pastCount})
+                  </button>
+                )}
               </div>
             ) : (
-              <div className="divide-y divide-slate-100">
-                {events.map((evt) => {
-                  const startDate = new Date(evt.scheduledStartAt);
-                  const isFuture = startDate.getTime() > Date.now();
-                  const timeStr = startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                  const dateStr = startDate.toLocaleDateString([], { month: 'short', day: 'numeric', weekday: 'short' });
+              <>
+                <div className="divide-y divide-slate-100">
+                  {paginatedView.pageItems.map((evt) => {
+                    const startDate = new Date(evt.scheduledStartAt);
+                    const endDate = new Date(evt.scheduledEndAt || evt.scheduledStartAt);
+                    const nowMs = paginatedView.evaluatedAtMs;
+                    const isFuture = endDate.getTime() >= nowMs;
+                    const isLive = startDate.getTime() <= nowMs && endDate.getTime() >= nowMs;
+                    const linkedMeeting = findLinkedMeetingForEvent(evt, meetings);
+                    const targetMeetingId = evt.meetingSessionId || linkedMeeting?.id;
+                    const timeStr = startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                    const dateStr = startDate.toLocaleDateString([], { month: 'short', day: 'numeric', weekday: 'short' });
 
-                  return (
-                    <div key={evt.id} className="py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-bold text-slate-900">{evt.eventTitle}</span>
-                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${isFuture ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-500'}`}>
-                            {isFuture ? 'Upcoming' : 'Past'}
-                          </span>
+                    return (
+                      <div key={evt.id} className="py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-bold text-slate-900">{evt.eventTitle}</span>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                isLive
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                                  : isFuture
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              {isLive ? 'Live Now' : isFuture ? 'Upcoming' : 'Past'}
+                            </span>
                           {evt.provider && (
                             <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-100">
                               <Video className="w-3 h-3" />
@@ -669,26 +825,25 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({ workers, onSelectMeeti
                             </button>
                           )
                         )}
-                        {evt.autoJoinEligible ? (
-                          evt.meetingSessionId ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (evt.meetingSessionId && onSelectMeeting && onSwitchTab) {
-                                  onSelectMeeting(evt.meetingSessionId);
-                                  onSwitchTab('intelligence');
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-purple-100 hover:bg-purple-200 text-purple-800 border border-purple-200 transition-colors cursor-pointer"
-                              title="Open summary, transcript & recording in Intelligence"
-                            >
-                              <CheckCircle2 className="w-3 h-3" /> Bot Scheduled · View Notes
-                            </button>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                              <CheckCircle2 className="w-3 h-3" /> Auto-Join Active
-                            </span>
-                          )
+                        {targetMeetingId ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (onSelectMeeting && onSwitchTab) {
+                                onSelectMeeting(targetMeetingId);
+                                onSwitchTab('intelligence');
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold bg-purple-100 hover:bg-purple-200 text-purple-800 border border-purple-200 transition-colors cursor-pointer"
+                            title="Open summary, transcript & video/audio in Intelligence"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            {isFuture ? 'Bot Scheduled · View Notes' : 'Summary, Transcript & Media'}
+                          </button>
+                        ) : evt.autoJoinEligible ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                            <CheckCircle2 className="w-3 h-3" /> {isFuture ? 'Auto-Join Active' : 'No Session Recorded'}
+                          </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-100 text-slate-500 border border-slate-200">
                             {evt.meetingUrl ? 'Auto-Join Paused' : 'No Meeting Link'}
@@ -698,7 +853,36 @@ export const CalendarTab: React.FC<CalendarTabProps> = ({ workers, onSelectMeeti
                     </div>
                   );
                 })}
-              </div>
+                </div>
+
+                {/* Pagination Bar */}
+                {paginatedView.totalPages > 1 && (
+                  <div className="mt-4 pt-4 border-t border-slate-100 flex items-center justify-between gap-3">
+                    <span className="text-xs text-slate-500">
+                      Page <span className="font-bold text-slate-800">{paginatedView.currentPage}</span> of{' '}
+                      <span className="font-bold text-slate-800">{paginatedView.totalPages}</span> ({paginatedView.filteredCount} calls)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={paginatedView.currentPage <= 1}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-slate-700 cursor-pointer"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" /> Previous
+                      </button>
+                      <button
+                        type="button"
+                        disabled={paginatedView.currentPage >= paginatedView.totalPages}
+                        onClick={() => setPage((p) => Math.min(paginatedView.totalPages, p + 1))}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-slate-700 cursor-pointer"
+                      >
+                        Next <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

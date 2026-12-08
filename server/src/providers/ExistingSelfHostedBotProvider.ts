@@ -121,7 +121,7 @@ export class ExistingSelfHostedBotProvider implements MeetingCaptureProvider {
         ...(process.env.BOT_SERVICE_KEY ? { 'x-sa-api-key': process.env.BOT_SERVICE_KEY } : {}),
       },
       body: JSON.stringify({
-        bearerToken: process.env.BOT_SERVICE_KEY || 'local-service-token',
+        ...(process.env.BOT_SERVICE_KEY ? { bearerToken: process.env.BOT_SERVICE_KEY } : {}),
         url: request.session.meetingUrl,
         name: request.botDisplayName,
         teamId: request.session.orgId,

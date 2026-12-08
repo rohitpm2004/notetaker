@@ -1,8 +1,23 @@
 import { Router, Request, Response } from 'express';
 import { DatabaseService } from '../database.js';
 import { ProviderRegistry } from '../providers/ProviderRegistry.js';
+import { BotIdentityManager } from '../services/botIdentityManager.js';
+import { WorkerOrchestrator } from '../services/workerOrchestrator.js';
 import { requireAdminRole, requireUserAuth } from '../services/security.js';
-import { CaptureProviderType, MeetingProvider, normalizeJoinStrategy, OrgJoinStrategy } from '../types.js';
+import {
+  CaptureProviderType,
+  deriveCanonicalBotStatus,
+  MeetingProvider,
+  normalizeJoinStrategy,
+  OrgJoinStrategy,
+} from '../types.js';
+
+function maskEmail(email?: string): string {
+  if (!email) return '—';
+  const [local, domain] = email.split('@');
+  if (!domain) return '***';
+  return `${local.slice(0, 2)}***@${domain}`;
+}
 
 const VALID_JOIN_STRATEGIES = new Set<OrgJoinStrategy>([
   'GUEST_FIRST',
@@ -29,7 +44,9 @@ const JOINED_OR_POST_JOIN_STATES = new Set([
 export function createAdminRouter(
   db: DatabaseService,
   providerRegistry: ProviderRegistry,
-  replayWebhookEvent: (eventId: string) => Promise<{ replayed: boolean; error?: string }>
+  replayWebhookEvent: (eventId: string) => Promise<{ replayed: boolean; error?: string }>,
+  botIdentityManager?: BotIdentityManager,
+  workerOrchestrator?: WorkerOrchestrator
 ): Router {
   const router = Router();
 
@@ -58,6 +75,9 @@ export function createAdminRouter(
         requireAdminBotApproval,
         assistantGroupEmail,
         defaultBotDisplayName,
+        maxBotsPerUser,
+        maxActiveMeetingsPerUser,
+        maxActiveMeetingsPerTenant,
       } = req.body || {};
 
       if (joinStrategy !== undefined && !VALID_JOIN_STRATEGIES.has(joinStrategy)) {
@@ -98,6 +118,18 @@ export function createAdminRouter(
           typeof defaultBotDisplayName === 'string' && defaultBotDisplayName.trim()
             ? defaultBotDisplayName.trim()
             : current.defaultBotDisplayName,
+        maxBotsPerUser:
+          typeof maxBotsPerUser === 'number' && maxBotsPerUser >= 1 && maxBotsPerUser <= 100
+            ? Math.floor(maxBotsPerUser)
+            : current.maxBotsPerUser,
+        maxActiveMeetingsPerUser:
+          typeof maxActiveMeetingsPerUser === 'number' && maxActiveMeetingsPerUser >= 1 && maxActiveMeetingsPerUser <= 50
+            ? Math.floor(maxActiveMeetingsPerUser)
+            : current.maxActiveMeetingsPerUser,
+        maxActiveMeetingsPerTenant:
+          typeof maxActiveMeetingsPerTenant === 'number' && maxActiveMeetingsPerTenant >= 1 && maxActiveMeetingsPerTenant <= 500
+            ? Math.floor(maxActiveMeetingsPerTenant)
+            : current.maxActiveMeetingsPerTenant,
         updatedAt: new Date().toISOString(),
       });
       res.json({ success: true, policy: updated });
@@ -167,6 +199,67 @@ export function createAdminRouter(
         browserOrCdpFailures,
         dockerOrAudioFailures,
         hostDenied,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  /**
+   * GET /api/admin/fleet
+   * Privacy-safe admin view separating org worker pool capacity, active executions, and masked user bot summaries.
+   */
+  router.get('/fleet', requireUserAuth, requireAdminRole, async (req: Request, res: Response) => {
+    try {
+      const orgId = req.auth?.orgId || 'default-org';
+      const userId = req.auth?.userId || 'admin';
+      const [orgBots, workers, executions, sessions, policy] = await Promise.all([
+        db.getBotIdentitiesByOrg(orgId),
+        db.getWorkers(),
+        db.getWorkerExecutions(),
+        db.getAllSessions(orgId),
+        db.getOrgPolicy(orgId),
+      ]);
+
+      const capacity = botIdentityManager
+        ? await botIdentityManager.computePoolCapacitySummary(userId, orgId)
+        : undefined;
+
+      const userBots = orgBots
+        .filter((b) => Boolean(b.ownerUserId))
+        .map((b) => ({
+          id: b.id,
+          displayName: b.displayName,
+          maskedEmail: maskEmail(b.email),
+          ownerUserId: b.ownerUserId,
+          platform: b.platform,
+          canonicalStatus: deriveCanonicalBotStatus(b),
+          authStatus: b.authStatus,
+          isEnabled: b.isEnabled,
+          activeSessionId: b.activeSessionId,
+          lastErrorCode: b.lastErrorCode,
+          lastVerifiedAt: b.lastVerifiedAt,
+        }));
+
+      const healthyWorkers = workers.filter((w) => w.status !== 'OFFLINE' && w.status !== 'DRAINING');
+      const totalSlots = healthyWorkers.reduce((s, w) => s + Math.max(0, w.maxCapacity || 1), 0);
+      const freeSlots = healthyWorkers.reduce((s, w) => s + (w.status === 'IDLE' ? Math.max(0, w.capacity) : 0), 0);
+      const workerPool = capacity?.workerPool ?? {
+        totalSlots,
+        occupiedSlots: Math.max(0, totalSlots - freeSlots),
+        freeSlots,
+        unhealthyWorkers: workers.length - healthyWorkers.length,
+        queuedMeetings: sessions.filter((s) => s.state === 'QUEUED').length,
+        maxGlobalActiveMeetings: policy.maxActiveMeetingsPerTenant ?? Number(process.env.MAX_GLOBAL_ACTIVE_MEETINGS || 10),
+        orchestratorMode: process.env.WORKER_ORCHESTRATOR_MODE || 'POOL',
+      };
+
+      res.json({
+        userBots,
+        workerPool,
+        elasticScaling: workerOrchestrator?.getElasticStatus(),
+        executions: executions.slice(0, 30),
+        workers,
       });
     } catch (err: any) {
       res.status(500).json({ error: err.message });

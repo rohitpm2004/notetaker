@@ -7,10 +7,12 @@
 **/node_modules/
 **/dist/
 
-# Local Dev Databases & OS Artifacts
+# Local Dev Databases, Logs & Nested Repo
 local_meetings_db.json
 server/local_meetings_db.json
 NUL
+*.log
+bot-engine/
 
 # Browser Profiles, Google Auth State & Cookies (NEVER commit)
 .chrome_bot_session/

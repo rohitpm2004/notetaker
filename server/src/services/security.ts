@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { Request, Response, NextFunction } from 'express';
 import { AuthService } from './authService.js';
+import { DatabaseService } from '../database.js';
 
 export interface AuthContext {
   userId: string;
@@ -188,4 +190,64 @@ export function redactSensitiveHeaders(obj: Record<string, unknown>): Record<str
     }
   }
   return copy;
+}
+
+const RECORDING_MEDIA_ID_RE = /^([a-zA-Z0-9_-]+?)(?:_audio|_captions)?\.(?:webm|mp3|wav|m4a|ogg|mp4|txt)$/i;
+
+/**
+ * Fail-closed org ownership middleware guarding static media routes (`/api/media/recordings`, `/api/media/uploads`).
+ */
+export function createMediaOrgGuard(db: DatabaseService, kind: 'recordings' | 'uploads') {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    if (!req.auth) {
+      res.status(401).json({ error: 'Unauthorized: valid API token required.' });
+      return;
+    }
+
+    const filename = path.basename(req.path || '');
+    if (!filename || filename === '.' || filename === '..') {
+      res.status(404).json({ error: 'Media not found' });
+      return;
+    }
+
+    let meetingId: string | undefined;
+    if (kind === 'recordings') {
+      const match = filename.match(RECORDING_MEDIA_ID_RE);
+      if (!match) {
+        res.status(404).json({ error: 'Media not found' });
+        return;
+      }
+      meetingId = match[1];
+    } else {
+      const expectedUrl = `/api/media/uploads/${filename}`;
+      meetingId = await db.findMeetingIdByMediaUrl(expectedUrl);
+      if (!meetingId) {
+        const prefixMatch = filename.match(/^((?:meet|sim)_[a-zA-Z0-9_-]+?)\.(?:webm|mp3|wav|m4a|ogg|mp4)$/i);
+        meetingId = prefixMatch?.[1];
+      }
+      if (!meetingId) {
+        res.status(404).json({ error: 'Media not found' });
+        return;
+      }
+    }
+
+    const session = await db.getSessionById(meetingId);
+    if (session) {
+      const ownedSession = await db.getSessionById(meetingId, req.auth.orgId);
+      if (!ownedSession) {
+        res.status(404).json({ error: 'Media not found' });
+        return;
+      }
+      next();
+      return;
+    }
+
+    const legacyMeeting = await db.getMeetingById(meetingId);
+    if (legacyMeeting && req.auth.orgId === 'default-org') {
+      next();
+      return;
+    }
+
+    res.status(404).json({ error: 'Media not found' });
+  };
 }
