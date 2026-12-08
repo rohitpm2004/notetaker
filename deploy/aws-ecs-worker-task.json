@@ -14,9 +14,6 @@
       "portMappings": [
         { "containerPort": 9223, "protocol": "tcp" }
       ],
-      "linuxParameters": {
-        "sharedMemorySize": 1024
-      },
       "healthCheck": {
         "command": [
           "CMD-SHELL",
