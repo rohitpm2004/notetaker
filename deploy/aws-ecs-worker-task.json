@@ -4,12 +4,12 @@
   "requiresCompatibilities": ["FARGATE"],
   "cpu": "2048",
   "memory": "4096",
-  "executionRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/ecsTaskExecutionRole",
-  "taskRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/samparkWorkerTaskRole",
+  "executionRoleArn": "arn:aws:iam::632393508789:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::632393508789:role/samparkWorkerTaskRole",
   "containerDefinitions": [
     {
       "name": "chrome-cdp",
-      "image": "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/sampark-chrome-cdp:latest",
+      "image": "632393508789.dkr.ecr.ap-south-1.amazonaws.com/sampark-chrome-cdp:latest",
       "essential": true,
       "portMappings": [
         { "containerPort": 9223, "protocol": "tcp" }
@@ -29,7 +29,7 @@
     },
     {
       "name": "meeting-bot",
-      "image": "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/sampark-meeting-bot:latest",
+      "image": "632393508789.dkr.ecr.ap-south-1.amazonaws.com/sampark-meeting-bot:latest",
       "essential": true,
       "portMappings": [
         { "containerPort": 3000, "protocol": "tcp" }
@@ -40,32 +40,30 @@
       "environment": [
         { "name": "NODE_ENV", "value": "production" },
         { "name": "GOOGLE_CHROME_CDP_URL", "value": "http://127.0.0.1:9223" },
-        { "name": "UPLOADER_TYPE", "value": "s3" },
-        { "name": "S3_BUCKET_NAME", "value": "<YOUR_RECORDINGS_BUCKET>" },
-        { "name": "S3_REGION", "value": "<AWS_REGION>" },
+        { "name": "UPLOADER_TYPE", "value": "local" },
         { "name": "NOTIFY_WEBHOOK_ENABLED", "value": "true" },
         { "name": "WORKER_HEARTBEAT_INTERVAL_MS", "value": "15000" }
       ],
       "secrets": [
         {
           "name": "BOT_SERVICE_KEY",
-          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/BOT_SERVICE_KEY"
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:632393508789:secret:sampark/prod/worker-tReioc:BOT_SERVICE_KEY::"
         },
         {
           "name": "SCREENAPP_BACKEND_SERVICE_API_KEY",
-          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/BOT_SERVICE_KEY"
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:632393508789:secret:sampark/prod/worker-tReioc:BOT_SERVICE_KEY::"
         },
         {
           "name": "NOTIFY_WEBHOOK_SECRET",
-          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/BOT_WEBHOOK_SECRET"
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:632393508789:secret:sampark/prod/worker-tReioc:BOT_WEBHOOK_SECRET::"
         },
         {
           "name": "GROQ_API_KEY",
-          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/GROQ_API_KEY"
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:632393508789:secret:sampark/prod/worker-tReioc:GROQ_API_KEY::"
         },
         {
           "name": "DEEPSEEK_API_KEY",
-          "valueFrom": "arn:aws:secretsmanager:<AWS_REGION>:<AWS_ACCOUNT_ID>:secret:sampark/prod/DEEPSEEK_API_KEY"
+          "valueFrom": "arn:aws:secretsmanager:ap-south-1:632393508789:secret:sampark/prod/worker-tReioc:DEEPSEEK_API_KEY::"
         }
       ],
       "healthCheck": {
