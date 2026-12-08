@@ -24,7 +24,7 @@
         ],
         "interval": 5,
         "timeout": 3,
-        "retries": 20
+        "retries": 10
       }
     },
     {
