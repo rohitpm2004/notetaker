@@ -1,0 +1,108 @@
+name: Deploy Server to EC2
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'server/**'
+      - 'package.json'
+      - '.github/workflows/deploy-ec2.yml'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install & Build Server
+        working-directory: server
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package Build Artifacts
+        run: |
+          tar -czf server-bundle.tar.gz -C server dist migrations package.json package-lock.json
+
+      - name: Prepare SSH Key & Upload Bundle to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          SERVER_ENV: ${{ secrets.SERVER_ENV }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "Missing EC2_HOST or EC2_SSH_KEY GitHub Secret."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key.pem
+          chmod 600 ~/.ssh/ec2_key.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          scp -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=accept-new server-bundle.tar.gz "ubuntu@${EC2_HOST}:/tmp/server-bundle.tar.gz"
+
+          if [ -n "$SERVER_ENV" ]; then
+            printf '%s\n' "$SERVER_ENV" > /tmp/server.env
+            chmod 600 /tmp/server.env
+            scp -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=accept-new /tmp/server.env "ubuntu@${EC2_HOST}:/tmp/server.env"
+            rm -f /tmp/server.env
+          fi
+
+          ssh -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=accept-new "ubuntu@${EC2_HOST}" 'bash -s' << 'REMOTE_EOF'
+            set -euo pipefail
+
+            # One-time bootstrap: 2 GB swap, Node 22, PM2
+            if [ "$(swapon --show | wc -l)" -eq 0 ] && [ ! -f /swapfile ]; then
+              sudo fallocate -l 2G /swapfile
+              sudo chmod 600 /swapfile
+              sudo mkswap /swapfile
+              sudo swapon /swapfile
+              echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
+            fi
+
+            NODE_MAJOR=$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo 0)
+            if [ "$NODE_MAJOR" -lt 22 ]; then
+              curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+              sudo apt-get install -y nodejs
+            fi
+
+            if ! command -v pm2 >/dev/null 2>&1; then
+              sudo npm install -g pm2
+            fi
+
+            mkdir -p ~/notetaker/server
+            tar -xzf /tmp/server-bundle.tar.gz -C ~/notetaker/server
+            rm -f /tmp/server-bundle.tar.gz
+
+            if [ -f /tmp/server.env ]; then
+              mv /tmp/server.env ~/notetaker/server/.env
+              chmod 600 ~/notetaker/server/.env
+            fi
+
+            cd ~/notetaker/server
+            npm ci --omit=dev
+
+            if pm2 describe sampark-server >/dev/null 2>&1; then
+              pm2 restart sampark-server --update-env
+            else
+              pm2 start dist/index.js --name sampark-server --cwd ~/notetaker/server
+            fi
+            pm2 save
+
+            sleep 3
+            curl -fsS http://127.0.0.1:5000/api/health
+          REMOTE_EOF
+
+          rm -f ~/.ssh/ec2_key.pem
