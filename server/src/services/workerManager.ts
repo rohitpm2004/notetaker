@@ -18,7 +18,29 @@ export class WorkerManager {
   }
 
   public async seedConfiguredWorkers(): Promise<void> {
-    const raw = process.env.MEETING_BOT_URLS || process.env.MEETING_BOT_URL || 'http://localhost:3001';
+    const mode = (process.env.WORKER_ORCHESTRATOR_MODE || 'pool').toLowerCase();
+    const explicitUrls = (process.env.MEETING_BOT_URLS || process.env.MEETING_BOT_URL || '').trim();
+    if (!explicitUrls && mode !== 'pool') {
+      // In elastic docker/ecs mode without explicit static worker URLs, do not seed a fake localhost:3001 worker
+      // and retire any stale seeded pool rows so dynamic ECS/Docker workers handle dispatches.
+      const existing = await this.db.getWorkers().catch(() => []);
+      const now = new Date().toISOString();
+      for (const w of existing) {
+        if (w.metadata?.seeded && w.status !== 'OFFLINE') {
+          await this.db
+            .upsertWorkerHeartbeat({
+              ...w,
+              status: 'OFFLINE',
+              activeMeetingId: undefined,
+              capacity: 0,
+              updatedAt: now,
+            })
+            .catch(() => {});
+        }
+      }
+      return;
+    }
+    const raw = explicitUrls || 'http://localhost:3001';
     const urls = raw
       .split(',')
       .map((u) => u.trim())
