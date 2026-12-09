@@ -20,9 +20,7 @@ export function createBotRouter(
     string,
     {
       loginId: string;
-      workerId: string;
       endpointUrl: string;
-      authMeetingId: string;
       botIdentityId: string;
       email: string;
       userId: string;
@@ -46,9 +44,6 @@ export function createBotRouter(
         headers: botServiceHeaders(),
         signal: AbortSignal.timeout(4000),
       }).catch(() => {});
-    }
-    if (workerOrchestrator) {
-      await workerOrchestrator.releaseWorkerSlot(sess.workerId, sess.authMeetingId, 'COMPLETED').catch(() => {});
     }
   };
 
@@ -597,18 +592,14 @@ export function createBotRouter(
       return;
     }
 
-    const authMeetingId = `auth_${botIdentityId}_${Date.now()}`;
-    const reservation = await workerOrchestrator.reserveWorkerSlot({
-      meetingId: authMeetingId,
-      botIdentityId,
-    });
-    if (!reservation || !reservation.endpointUrl) {
+    const endpointUrl = await workerOrchestrator.pickHealthyWorkerEndpoint();
+    if (!endpointUrl) {
       res.status(503).json({ error: 'No worker container is available right now. Please try again in a few seconds.' });
       return;
     }
 
     try {
-      const workerRes = await fetch(`${reservation.endpointUrl}/auth-session/start`, {
+      const workerRes = await fetch(`${endpointUrl}/auth-session/start`, {
         method: 'POST',
         headers: botServiceHeaders(),
         body: JSON.stringify({ email }),
@@ -626,9 +617,7 @@ export function createBotRouter(
 
       remoteLoginSessions.set(loginId, {
         loginId,
-        workerId: reservation.workerId,
-        endpointUrl: reservation.endpointUrl,
-        authMeetingId,
+        endpointUrl,
         botIdentityId,
         email,
         userId,
@@ -637,7 +626,6 @@ export function createBotRouter(
 
       res.json({ loginId, width: workerData.width || 1024, height: workerData.height || 700 });
     } catch (err: any) {
-      await workerOrchestrator.releaseWorkerSlot(reservation.workerId, authMeetingId, 'FAILED', err?.message).catch(() => {});
       res.status(502).json({ error: err?.message || 'Failed to start remote Google sign-in browser' });
     }
   });

@@ -378,6 +378,22 @@ export class WorkerOrchestrator {
     return reservation;
   }
 
+  /** Returns an idle worker endpoint without creating a meeting_workers FK reservation (for ephemeral remote auth). */
+  public async pickHealthyWorkerEndpoint(): Promise<string | null> {
+    const findIdle = async () => {
+      const workers = await this.db.getWorkers();
+      return workers.find((w) => w.status === 'IDLE' && w.capacity > 0 && w.endpointUrl)?.endpointUrl || null;
+    };
+    const existing = await findIdle();
+    if (existing) return existing;
+    const cfg = getOrchestratorConfig();
+    if (cfg.mode !== 'pool') {
+      await this.ensureCapacityForDemand(1).catch(() => 0);
+      return findIdle();
+    }
+    return null;
+  }
+
   public async markExecutionRunning(meetingId: string): Promise<void> {
     const existing = await this.db.getWorkerExecutions({ meetingId });
     const latest = existing[0];
