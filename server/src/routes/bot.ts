@@ -5,13 +5,52 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { requireUserAuth, requireAdminRole } from '../services/security.js';
 import { BotIdentityManager } from '../services/botIdentityManager.js';
+import { WorkerOrchestrator } from '../services/workerOrchestrator.js';
 import { deriveCanonicalBotStatus } from '../types.js';
 
 const getRootDir = () => (process.cwd().endsWith('server') ? path.resolve(process.cwd(), '..') : process.cwd());
 
-export function createBotRouter(botIdentityManager?: BotIdentityManager): Router {
+export function createBotRouter(
+  botIdentityManager?: BotIdentityManager,
+  workerOrchestrator?: WorkerOrchestrator
+): Router {
   const router = Router();
   const activeLoginSpawns = new Set<string>();
+  const remoteLoginSessions = new Map<
+    string,
+    {
+      loginId: string;
+      workerId: string;
+      endpointUrl: string;
+      authMeetingId: string;
+      botIdentityId: string;
+      email: string;
+      userId: string;
+      cleanupTimer: NodeJS.Timeout;
+    }
+  >();
+
+  const botServiceHeaders = () => ({
+    'Content-Type': 'application/json',
+    ...(process.env.BOT_SERVICE_KEY ? { 'x-sa-api-key': process.env.BOT_SERVICE_KEY } : {}),
+  });
+
+  const releaseRemoteLoginSession = async (loginId: string, notifyWorker = true): Promise<void> => {
+    const sess = remoteLoginSessions.get(loginId);
+    if (!sess) return;
+    remoteLoginSessions.delete(loginId);
+    clearTimeout(sess.cleanupTimer);
+    if (notifyWorker) {
+      await fetch(`${sess.endpointUrl}/auth-session/${encodeURIComponent(loginId)}/stop`, {
+        method: 'POST',
+        headers: botServiceHeaders(),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
+    if (workerOrchestrator) {
+      await workerOrchestrator.releaseWorkerSlot(sess.workerId, sess.authMeetingId, 'COMPLETED').catch(() => {});
+    }
+  };
 
   const ensureManager = (res: Response): BotIdentityManager | null => {
     if (!botIdentityManager) {
@@ -526,6 +565,165 @@ export function createBotRouter(botIdentityManager?: BotIdentityManager): Router
       lastVerified: result.identity.lastVerifiedAt,
       message: result.valid ? `Bot session active for ${result.identity.email}` : 'Bot session expired or unconfigured.',
     });
+  });
+
+  router.post('/remote-login/start', requireUserAuth, async (req: Request, res: Response) => {
+    const mgr = ensureManager(res);
+    if (!mgr) return;
+    if (!workerOrchestrator) {
+      res.status(503).json({ error: 'WorkerOrchestrator not initialized' });
+      return;
+    }
+    const userId = req.auth?.userId;
+    const orgId = req.auth?.orgId || 'default-org';
+    const isAdmin = req.auth?.role === 'ADMIN';
+    if (!userId) {
+      res.status(401).json({ error: 'Authenticated user required' });
+      return;
+    }
+
+    const botIdentityId = typeof req.body?.botIdentityId === 'string' ? req.body.botIdentityId.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!botIdentityId || !email || !email.includes('@')) {
+      res.status(400).json({ error: 'botIdentityId and a valid Google email are required' });
+      return;
+    }
+
+    const userBots = await mgr.listUserIdentities(userId, orgId);
+    const orgBots = isAdmin ? await mgr.listOrgIdentities(orgId) : [];
+    const allowed = userBots.some((b) => b.id === botIdentityId) || orgBots.some((b) => b.id === botIdentityId);
+    if (!allowed) {
+      res.status(403).json({ error: 'You do not have permission to authenticate this bot identity.' });
+      return;
+    }
+
+    const authMeetingId = `auth_${botIdentityId}_${Date.now()}`;
+    const reservation = await workerOrchestrator.reserveWorkerSlot({
+      meetingId: authMeetingId,
+      botIdentityId,
+    });
+    if (!reservation || !reservation.endpointUrl) {
+      res.status(503).json({ error: 'No worker container is available right now. Please try again in a few seconds.' });
+      return;
+    }
+
+    try {
+      const workerRes = await fetch(`${reservation.endpointUrl}/auth-session/start`, {
+        method: 'POST',
+        headers: botServiceHeaders(),
+        body: JSON.stringify({ email }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const workerData = (await workerRes.json().catch(() => ({}))) as any;
+      if (!workerRes.ok || !workerData?.loginId) {
+        throw new Error(workerData?.error || `Worker returned HTTP ${workerRes.status}`);
+      }
+
+      const loginId = String(workerData.loginId);
+      const cleanupTimer = setTimeout(() => {
+        void releaseRemoteLoginSession(loginId, true);
+      }, 5 * 60 * 1000);
+
+      remoteLoginSessions.set(loginId, {
+        loginId,
+        workerId: reservation.workerId,
+        endpointUrl: reservation.endpointUrl,
+        authMeetingId,
+        botIdentityId,
+        email,
+        userId,
+        cleanupTimer,
+      });
+
+      res.json({ loginId, width: workerData.width || 1024, height: workerData.height || 700 });
+    } catch (err: any) {
+      await workerOrchestrator.releaseWorkerSlot(reservation.workerId, authMeetingId, 'FAILED', err?.message).catch(() => {});
+      res.status(502).json({ error: err?.message || 'Failed to start remote Google sign-in browser' });
+    }
+  });
+
+  router.get('/remote-login/:loginId/state', requireUserAuth, async (req: Request, res: Response) => {
+    const mgr = ensureManager(res);
+    if (!mgr) return;
+    const sess = remoteLoginSessions.get(req.params.loginId);
+    if (!sess || sess.userId !== req.auth?.userId) {
+      res.status(404).json({ error: 'Remote login session expired or not found' });
+      return;
+    }
+
+    try {
+      const workerRes = await fetch(
+        `${sess.endpointUrl}/auth-session/${encodeURIComponent(sess.loginId)}/state`,
+        { headers: botServiceHeaders(), signal: AbortSignal.timeout(10000) }
+      );
+      const data = (await workerRes.json().catch(() => ({}))) as any;
+      if (!workerRes.ok) {
+        if (workerRes.status === 404) {
+          await releaseRemoteLoginSession(sess.loginId, false);
+        }
+        res.status(workerRes.status).json({ error: data?.error || 'Failed to poll remote sign-in' });
+        return;
+      }
+
+      if (data.status === 'AUTHENTICATED' && data.storageState) {
+        const identity = await mgr.saveAuthenticatedSession(
+          sess.botIdentityId,
+          sess.email,
+          data.storageState,
+          sess.userId
+        );
+        await releaseRemoteLoginSession(sess.loginId, false);
+        res.json({
+          status: 'AUTHENTICATED',
+          message: `Authenticated bot ${sess.email}`,
+          identity,
+        });
+        return;
+      }
+
+      res.json({
+        status: data.status || 'PENDING',
+        currentUrl: data.currentUrl,
+        screenshotBase64: data.screenshotBase64 || null,
+        width: data.width || 1024,
+        height: data.height || 700,
+      });
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Lost connection to remote sign-in browser' });
+    }
+  });
+
+  router.post('/remote-login/:loginId/input', requireUserAuth, async (req: Request, res: Response) => {
+    const sess = remoteLoginSessions.get(req.params.loginId);
+    if (!sess || sess.userId !== req.auth?.userId) {
+      res.status(404).json({ error: 'Remote login session expired or not found' });
+      return;
+    }
+    try {
+      const workerRes = await fetch(
+        `${sess.endpointUrl}/auth-session/${encodeURIComponent(sess.loginId)}/input`,
+        {
+          method: 'POST',
+          headers: botServiceHeaders(),
+          body: JSON.stringify(req.body || {}),
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      const data = await workerRes.json().catch(() => ({}));
+      res.status(workerRes.status).json(data);
+    } catch (err: any) {
+      res.status(502).json({ error: err?.message || 'Failed forwarding input' });
+    }
+  });
+
+  router.post('/remote-login/:loginId/stop', requireUserAuth, async (req: Request, res: Response) => {
+    const sess = remoteLoginSessions.get(req.params.loginId);
+    if (sess && sess.userId !== req.auth?.userId) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    await releaseRemoteLoginSession(req.params.loginId, true);
+    res.json({ ok: true });
   });
 
   return router;

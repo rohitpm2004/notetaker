@@ -25,6 +25,7 @@ import type {
   PublicBotIdentityItem,
   TabType,
 } from '../types/meeting';
+import { RemoteBotLoginPanel } from '../components/RemoteBotLoginPanel';
 
 export interface BotAuditEntry {
   id?: number;
@@ -224,6 +225,7 @@ export const MyBotsTab: React.FC<MyBotsTabProps> = ({
   const [modal, setModal] = useState<ConnectModalState | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalStepLabel, setModalStepLabel] = useState<string | null>(null);
+  const [remoteLogin, setRemoteLogin] = useState<{ botIdentityId: string; email: string; displayName: string } | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -305,6 +307,7 @@ export const MyBotsTab: React.FC<MyBotsTabProps> = ({
 
   const closeModal = () => {
     if (modalBusy) return;
+    setRemoteLogin(null);
     setModal(null);
     setModalError(null);
     setModalStepLabel(null);
@@ -383,11 +386,14 @@ export const MyBotsTab: React.FC<MyBotsTabProps> = ({
         await onRefresh();
       }
 
-      setModalStepLabel(
-        modal.method === 'storageState'
-          ? 'Verifying and encrypting session cookies...'
-          : `Opening Chrome sign-in window for ${cleanEmail}... Complete Google sign-in to finish.`
-      );
+      if (modal.method === 'interactive') {
+        setModalBusy(false);
+        setModalStepLabel(null);
+        setRemoteLogin({ botIdentityId: targetBotId!, email: cleanEmail, displayName: cleanName });
+        return;
+      }
+
+      setModalStepLabel('Verifying and encrypting session cookies...');
 
       const connectRes = await fetch(`/api/bot/my-bots/${encodeURIComponent(targetBotId!)}/connect`, {
         method: 'POST',
@@ -1001,7 +1007,7 @@ export const MyBotsTab: React.FC<MyBotsTabProps> = ({
           aria-modal="true"
           aria-labelledby="add-bot-modal-title"
         >
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-lg overflow-hidden">
+          <div className={`bg-white rounded-2xl border border-slate-200 shadow-xl w-full ${remoteLogin ? 'max-w-3xl' : 'max-w-lg'} overflow-hidden`}>
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
               <div>
                 <h2 id="add-bot-modal-title" className="text-base font-bold text-slate-900">
@@ -1022,6 +1028,33 @@ export const MyBotsTab: React.FC<MyBotsTabProps> = ({
               </button>
             </div>
 
+            {remoteLogin ? (
+              <div className="p-6">
+                {modalError && (
+                  <div className="mb-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2">
+                    <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{modalError}</span>
+                  </div>
+                )}
+                <RemoteBotLoginPanel
+                  botIdentityId={remoteLogin.botIdentityId}
+                  email={remoteLogin.email}
+                  onAuthenticated={async (msg) => {
+                    await onRefresh();
+                    setFeedback({ type: 'success', text: msg });
+                    setRemoteLogin(null);
+                    setModal(null);
+                  }}
+                  onCancel={() => {
+                    setRemoteLogin(null);
+                  }}
+                  onError={(errMsg) => {
+                    setModalError(errMsg);
+                    setRemoteLogin(null);
+                  }}
+                />
+              </div>
+            ) : (
             <form onSubmit={handleModalSubmit} className="p-6 space-y-4">
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
                 <p className="font-semibold text-slate-800">Why a dedicated Google account?</p>
@@ -1090,8 +1123,8 @@ export const MyBotsTab: React.FC<MyBotsTabProps> = ({
                         : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
                     }`}
                   >
-                    <div className="text-xs font-bold">Interactive Chrome Login</div>
-                    <div className="text-[11px] opacity-80 mt-0.5">Local Dev · Opens sign-in window</div>
+                    <div className="text-xs font-bold">In-App Google Sign-In</div>
+                    <div className="text-[11px] opacity-80 mt-0.5">Direct browser sign-in · No JSON needed</div>
                   </button>
                   <button
                     type="button"
@@ -1153,6 +1186,7 @@ export const MyBotsTab: React.FC<MyBotsTabProps> = ({
                 </button>
               </div>
             </form>
+            )}
           </div>
         </div>
       )}

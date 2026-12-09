@@ -146,7 +146,7 @@ if (process.env.NODE_ENV !== 'test') {
 // Mount Modular Express Routers
 app.use('/api', createHealthRouter(db, workerManager, workerOrchestrator));
 app.use('/api/config', createConfigRouter(transcriptionService, summarizer));
-app.use('/api/bot', createBotRouter(botIdentityManager));
+app.use('/api/bot', createBotRouter(botIdentityManager, workerOrchestrator));
 app.use('/api/events', eventsRouter);
 
 const webhooksRouter = createWebhooksRouter(

@@ -31,6 +31,7 @@ import type {
   WorkerInfo,
 } from '../types/meeting';
 import { BotAuditEntry, BotStatusBadge, resolveBotStatus } from './MyBotsTab';
+import { RemoteBotLoginPanel } from '../components/RemoteBotLoginPanel';
 
 type CanonicalJoinStrategy = 'GUEST_FIRST' | 'AUTHENTICATED_FIRST' | 'GUEST_ONLY' | 'AUTHENTICATED_ONLY';
 
@@ -168,6 +169,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [authModal, setAuthModal] = useState<AdminAuthModalState | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [adminRemoteLogin, setAdminRemoteLogin] = useState<{ botIdentityId: string; email: string } | null>(null);
 
   // Policy & Telemetry
   const [orgPolicy, setOrgPolicy] = useState<OrgPolicyState>({
@@ -508,6 +510,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         setAuthError('Invalid storageState JSON.');
         return;
       }
+    }
+
+    if (authModal.method === 'interactive') {
+      setAuthError(null);
+      setAdminRemoteLogin({ botIdentityId: authModal.bot.id, email: cleanEmail });
+      return;
     }
 
     setAuthBusy(true);
@@ -1358,7 +1366,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           aria-modal="true"
           aria-labelledby="admin-bot-auth-title"
         >
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-lg overflow-hidden">
+          <div className={`bg-white rounded-2xl border border-slate-200 shadow-xl w-full ${adminRemoteLogin ? 'max-w-3xl' : 'max-w-lg'} overflow-hidden`}>
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
               <div>
                 <h2 id="admin-bot-auth-title" className="text-base font-bold text-slate-900">
@@ -1371,7 +1379,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <button
                 type="button"
                 disabled={authBusy}
-                onClick={() => setAuthModal(null)}
+                onClick={() => {
+                  setAdminRemoteLogin(null);
+                  setAuthModal(null);
+                }}
                 aria-label="Close modal"
                 className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100"
               >
@@ -1379,6 +1390,32 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </button>
             </div>
 
+            {adminRemoteLogin ? (
+              <div className="p-6">
+                {authError && (
+                  <div className="mb-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+                    {authError}
+                  </div>
+                )}
+                <RemoteBotLoginPanel
+                  botIdentityId={adminRemoteLogin.botIdentityId}
+                  email={adminRemoteLogin.email}
+                  onAuthenticated={async (msgText) => {
+                    setMsg({ type: 'success', text: msgText });
+                    setAdminRemoteLogin(null);
+                    setAuthModal(null);
+                    await loadAdminData();
+                  }}
+                  onCancel={() => {
+                    setAdminRemoteLogin(null);
+                  }}
+                  onError={(errMsg) => {
+                    setAuthError(errMsg);
+                    setAdminRemoteLogin(null);
+                  }}
+                />
+              </div>
+            ) : (
             <form onSubmit={handleAdminAuthSubmit} className="p-6 space-y-4">
               {authError && (
                 <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
@@ -1410,8 +1447,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       : 'border-slate-200 bg-white text-slate-700'
                   }`}
                 >
-                  <div className="font-bold">Interactive Chrome</div>
-                  <div className="text-[11px] opacity-80">Local Dev sign-in window</div>
+                  <div className="font-bold">In-App Google Sign-In</div>
+                  <div className="text-[11px] opacity-80">Direct browser sign-in</div>
                 </button>
                 <button
                   type="button"
@@ -1470,6 +1507,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </button>
               </div>
             </form>
+            )}
           </div>
         </div>
       )}
