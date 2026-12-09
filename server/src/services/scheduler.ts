@@ -230,6 +230,13 @@ export class MeetingScheduler {
           ? Number.POSITIVE_INFINITY
           : Math.max(1, Number(rawMaxGlobal || 25));
 
+      const orchestratorMode = getOrchestratorConfig().mode;
+      const ignoreWorkerAffinity = orchestratorMode === 'ecs';
+      const userActiveCounts = new Map<string, number>();
+      const tenantActiveCounts = new Map<string, number>();
+      const reservedBotCounts = new Map<string, number>();
+      const dispatchTasks: Array<() => Promise<void>> = [];
+
       for (const job of dueJobs) {
         if (job.jobType !== 'DISPATCH') continue;
 
@@ -258,18 +265,28 @@ export class MeetingScheduler {
           });
           continue;
         }
-        const maxUserActive = orgPolicy.maxActiveMeetingsPerUser ?? Number(process.env.MAX_ACTIVE_MEETINGS_PER_USER || 3);
-        const maxTenantActive = orgPolicy.maxActiveMeetingsPerTenant ?? Number(process.env.MAX_ACTIVE_MEETINGS_PER_TENANT || 10);
-        const userActiveCount = await this.db.countActiveSessionsByUser(session.createdBy, session.orgId);
+        const rawUserMax = orgPolicy.maxActiveMeetingsPerUser ?? Number(process.env.MAX_ACTIVE_MEETINGS_PER_USER ?? 3);
+        const maxUserActive = rawUserMax === 0 ? Number.POSITIVE_INFINITY : rawUserMax;
+        const rawTenantMax = orgPolicy.maxActiveMeetingsPerTenant ?? Number(process.env.MAX_ACTIVE_MEETINGS_PER_TENANT ?? 10);
+        const maxTenantActive = rawTenantMax === 0 ? Number.POSITIVE_INFINITY : rawTenantMax;
+        const userKey = `${session.orgId}:${session.createdBy}`;
+        if (!userActiveCounts.has(userKey)) {
+          userActiveCounts.set(userKey, await this.db.countActiveSessionsByUser(session.createdBy, session.orgId));
+        }
+        const userActiveCount = userActiveCounts.get(userKey)!;
         if (userActiveCount >= maxUserActive) {
           await this.db.updateSessionIdentityAllocation(session.id, {
             joinEligibilityNote: `Queued: user active limit reached (${userActiveCount}/${maxUserActive}).`,
           });
           continue;
         }
-        const tenantActiveCount = activeGlobalSessions.filter(
-          (s) => s.orgId === session.orgId && LIVE_STATES.has(s.state)
-        ).length;
+        if (!tenantActiveCounts.has(session.orgId)) {
+          tenantActiveCounts.set(
+            session.orgId,
+            activeGlobalSessions.filter((s) => s.orgId === session.orgId && LIVE_STATES.has(s.state)).length
+          );
+        }
+        const tenantActiveCount = tenantActiveCounts.get(session.orgId)!;
         if (tenantActiveCount >= maxTenantActive) {
           await this.db.updateSessionIdentityAllocation(session.id, {
             joinEligibilityNote: `Queued: tenant capacity limit reached (${tenantActiveCount}/${maxTenantActive}).`,
@@ -286,7 +303,10 @@ export class MeetingScheduler {
         let eligibilityNote = session.joinEligibilityNote;
 
         if (this.botIdentityManager) {
-          const allIdentities = await this.db.getBotIdentities();
+          const allIdentities = (await this.db.getBotIdentities()).map((b) => ({
+            ...b,
+            activeSessionCount: (b.activeSessionCount ?? (b.activeSessionId ? 1 : 0)) + (reservedBotCounts.get(b.id) ?? 0),
+          }));
           const allWorkers = await this.db.getWorkers();
           if (selectedBotIdentityId && selectedIdentityMode === 'DEDICATED_ACCOUNT') {
             const pinned = allIdentities.find(
@@ -298,11 +318,11 @@ export class MeetingScheduler {
                 (!b.organizationId || b.organizationId === session.orgId) &&
                 (!b.ownerUserId || b.ownerUserId === session.createdBy) &&
                 (b.activeSessionCount ?? (b.activeSessionId ? 1 : 0)) <
-                  (b.profileDir ? 1 : (b.maxConcurrentSessions ?? 1))
+                  (b.profileDir && !ignoreWorkerAffinity ? 1 : (b.maxConcurrentSessions ?? 1))
             );
             if (pinned) {
               selectedBotRecord = pinned;
-              preferredWorkerId = pinned.assignedWorkerId;
+              preferredWorkerId = ignoreWorkerAffinity ? undefined : pinned.assignedWorkerId;
               selectedEligibility = 'ELIGIBLE';
               effectiveDisplayName = pinned.displayName;
             } else {
@@ -333,6 +353,7 @@ export class MeetingScheduler {
               requireDedicatedAuth: Boolean(session.guestEscalationUsed),
               assistantGroupEmail: orgPolicy.assistantGroupEmail,
               strategy: orgPolicy.joinStrategy,
+              ignoreWorkerAffinity,
             });
             selectedIdentityMode = decision.mode;
             selectedEligibility = decision.eligibilityStatus;
@@ -385,12 +406,21 @@ export class MeetingScheduler {
           continue;
         }
 
+        globalActiveCount++;
+        userActiveCounts.set(userKey, userActiveCount + 1);
+        tenantActiveCounts.set(session.orgId, tenantActiveCount + 1);
+        if (selectedBotIdentityId && selectedIdentityMode === 'DEDICATED_ACCOUNT') {
+          reservedBotCounts.set(selectedBotIdentityId, (reservedBotCounts.get(selectedBotIdentityId) ?? 0) + 1);
+        }
+
         const needsLocalWorker = provider.name === 'SELF_HOSTED';
         const excludeWorkerId =
           !preferredWorkerId && typeof job.payload?.previousWorkerId === 'string'
             ? String(job.payload.previousWorkerId)
             : undefined;
-        const strictPin = Boolean(selectedBotRecord?.profileDir && selectedBotRecord?.assignedWorkerId);
+        const strictPin = !ignoreWorkerAffinity && Boolean(selectedBotRecord?.profileDir && selectedBotRecord?.assignedWorkerId);
+
+        dispatchTasks.push(async () => {
         const reservation = needsLocalWorker
           ? this.workerOrchestrator
             ? await this.workerOrchestrator.reserveWorkerSlot({
@@ -414,7 +444,7 @@ export class MeetingScheduler {
             message: 'All worker slots are currently occupied; meeting remains queued.',
             timestamp: new Date().toISOString(),
           });
-          continue;
+          return;
         }
 
         let dispatchStorageState: Record<string, unknown> | undefined;
@@ -448,7 +478,7 @@ export class MeetingScheduler {
               errorCode: 'AUTHENTICATION_REQUIRED',
               errorMessage: reason,
             });
-            continue;
+            return;
           }
           await this.db.updateReservationState(session.id, 'PROVISIONING').catch(() => {});
         }
@@ -525,7 +555,6 @@ export class MeetingScheduler {
             fencingToken: reservation.fencingToken,
             updatedAt: new Date().toISOString(),
           });
-          globalActiveCount++;
           dispatchedCount++;
         } catch (err: any) {
           if (needsLocalWorker) {
@@ -545,7 +574,6 @@ export class MeetingScheduler {
             try {
               await this.onFallbackDispatch(session);
               await this.db.upsertJob({ ...job, status: 'COMPLETED', updatedAt: new Date().toISOString() });
-              globalActiveCount++;
               dispatchedCount++;
             } catch (fbErr: any) {
               await this.db.upsertJob({
@@ -582,6 +610,10 @@ export class MeetingScheduler {
             }
           }
         }
+        });
+      }
+      if (dispatchTasks.length > 0) {
+        await Promise.allSettled(dispatchTasks.map((fn) => fn()));
       }
       await this.prewarmUpcomingMeetings(now).catch(() => {});
     } finally {

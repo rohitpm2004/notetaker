@@ -44,6 +44,7 @@ export interface IdentitySelectionInput {
   requireDedicatedAuth?: boolean;
   assistantGroupEmail?: string;
   strategy?: OrgJoinStrategy;
+  ignoreWorkerAffinity?: boolean;
 }
 
 export interface IdentitySelectionDecision {
@@ -139,7 +140,7 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
       return false;
     }
     if (activeCount >= maxSlots) return false;
-    if (input.workers.length > 0 && b.profileDir && b.assignedWorkerId && maxSlots === 1) {
+    if (!input.ignoreWorkerAffinity && input.workers.length > 0 && b.profileDir && b.assignedWorkerId && maxSlots === 1) {
       return idleWorkerIds.has(b.assignedWorkerId);
     }
     return true;
@@ -208,7 +209,7 @@ export function selectJoinIdentityPolicy(input: IdentitySelectionInput): Identit
     if (reasonParts.length === 0) reasonParts.push(`Dedicated authenticated ${input.provider} bot pool`);
 
     const preferredWorkerId =
-      chosen.bot.assignedWorkerId && (input.workers.length === 0 || idleWorkerIds.has(chosen.bot.assignedWorkerId))
+      !input.ignoreWorkerAffinity && chosen.bot.assignedWorkerId && (input.workers.length === 0 || idleWorkerIds.has(chosen.bot.assignedWorkerId))
         ? chosen.bot.assignedWorkerId
         : undefined;
 

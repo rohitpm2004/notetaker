@@ -400,4 +400,127 @@ describe('Elastic Worker Auto-Scaling (Pre-warm, Unbounded Burst, OOM Guard, Sec
       globalThis.fetch = origFetch;
     }
   });
+
+  it('dispatches multiple due meetings concurrently in ecs mode with 0=unlimited caps and ignores stale worker pinning', async () => {
+    process.env.WORKER_ORCHESTRATOR_MODE = 'ecs';
+    process.env.ECS_CLUSTER = 'sampark-saathi-workers';
+    process.env.ECS_TASK_DEFINITION = 'sampark-meeting-worker';
+    process.env.ECS_SUBNETS = 'subnet-111';
+    process.env.AWS_REGION = 'ap-south-1';
+    process.env.AWS_ACCESS_KEY_ID = 'AKIA_TEST';
+    process.env.AWS_SECRET_ACCESS_KEY = 'secret_test';
+    process.env.CONTROL_PLANE_PUBLIC_URL = 'https://notes-api.example.com';
+    process.env.MAX_ACTIVE_MEETINGS_PER_USER = '0';
+    process.env.MAX_ACTIVE_MEETINGS_PER_TENANT = '0';
+
+    const botMgr = new BotIdentityManager(db);
+    const bot1 = await botMgr.registerOrUpdateIdentity(
+      {
+        platform: 'GOOGLE_MEET',
+        displayName: 'Kirsagar minakas',
+        email: 'bot1@example.com',
+        ownerUserId: 'usr_par',
+        organizationId: 'org_par',
+        profileDir: '/tmp/old-profile-1',
+        assignedWorkerId: 'worker-1',
+      },
+      'usr_par'
+    );
+    await botMgr.saveAuthenticatedSession(
+      bot1.id,
+      'bot1@example.com',
+      { cookies: [{ name: 'SID', value: 'secret-bot-cookie-1' }] },
+      'usr_par'
+    );
+    const bot2 = await botMgr.registerOrUpdateIdentity(
+      {
+        platform: 'GOOGLE_MEET',
+        displayName: 'Kirsagarnandini',
+        email: 'bot2@example.com',
+        ownerUserId: 'usr_par',
+        organizationId: 'org_par',
+        profileDir: '/tmp/old-profile-2',
+        assignedWorkerId: 'worker-2',
+      },
+      'usr_par'
+    );
+    await botMgr.saveAuthenticatedSession(
+      bot2.id,
+      'bot2@example.com',
+      { cookies: [{ name: 'SID', value: 'secret-bot-cookie-2' }] },
+      'usr_par'
+    );
+    expect(bot1.id).toBeTruthy();
+    expect(bot2.id).toBeTruthy();
+
+    const orchestrator = new WorkerOrchestrator(db, workerMgr);
+    const registry = new ProviderRegistry();
+    const joinCalls: string[] = [];
+    const origFetch = globalThis.fetch;
+    let spawnSeq = 0;
+
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers || {}) as Record<string, string>;
+      const target = String(headers['x-amz-target'] || headers['X-Amz-Target'] || '');
+      if (url.includes('ecs.ap-south-1.amazonaws.com') && target.endsWith('.RunTask')) {
+        spawnSeq++;
+        const idx = spawnSeq;
+        const workerIdMatch = String(init?.body || '').match(/worker-ecs-[a-z0-9-]+/);
+        if (workerIdMatch) {
+          await orchestrator.registerWorker({
+            workerId: workerIdMatch[0],
+            endpointUrl: `http://10.0.1.${20 + idx}:3000`,
+            containerId: `arn:aws:ecs:ap-south-1:123:task/${idx}`,
+          });
+        }
+        return new Response(JSON.stringify({ tasks: [{ taskArn: `arn:aws:ecs:ap-south-1:123:task/${idx}` }] }), { status: 200 });
+      }
+      if (url.endsWith('/health')) {
+        return new Response(JSON.stringify({ status: 'healthy' }), { status: 200 });
+      }
+      if (url.endsWith('/google/join')) {
+        joinCalls.push(url);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return origFetch(input, init);
+    }) as any;
+
+    try {
+      const scheduler = new MeetingScheduler(db, workerMgr, undefined, botMgr, registry, orchestrator);
+      const auth = { userId: 'usr_par', email: 'u@example.com', orgId: 'org_par', role: 'ADMIN' as const };
+      await scheduler.scheduleMeeting(
+        {
+          meetingTitle: 'Call 1',
+          meetingUrl: 'https://meet.google.com/aaa-bbbb-ccc',
+          timezone: 'UTC',
+          botDisplayName: 'Bot',
+          maxDurationMinutes: 60,
+          emptyGraceSeconds: 30,
+          recordingPreferences: { recordVideo: true, recordAudio: true, captureSlides: true },
+        },
+        auth,
+        false
+      );
+      await scheduler.scheduleMeeting(
+        {
+          meetingTitle: 'Call 2',
+          meetingUrl: 'https://meet.google.com/ddd-eeee-fff',
+          timezone: 'UTC',
+          botDisplayName: 'Bot',
+          maxDurationMinutes: 60,
+          emptyGraceSeconds: 30,
+          recordingPreferences: { recordVideo: true, recordAudio: true, captureSlides: true },
+        },
+        auth,
+        false
+      );
+
+      const dispatched = await scheduler.tick(new Date(Date.now() + 5000));
+      expect(dispatched).toBe(2);
+      expect(joinCalls.length).toBe(2);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
