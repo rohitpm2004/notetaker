@@ -12,6 +12,11 @@ import {
   PublicBotIdentity,
 } from '../types.js';
 
+const getDefaultBotMaxConcurrentSessions = (): number => {
+  const parsed = Number(process.env.BOT_DEFAULT_MAX_CONCURRENT_SESSIONS);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1;
+};
+
 const GOOGLE_AUTH_COOKIE_NAMES = new Set([
   'SID',
   '__Secure-3PSID',
@@ -239,7 +244,7 @@ export class BotIdentityManager {
       avatarUrl: input.avatarUrl ?? existing?.avatarUrl,
       authType,
       profileStorageReference: existing?.profileStorageReference || `prof_${id}`,
-      maxConcurrentSessions: 1,
+      maxConcurrentSessions: existing?.maxConcurrentSessions ?? getDefaultBotMaxConcurrentSessions(),
       activeSessionCount: existing?.activeSessionCount ?? 0,
       assignedWorkerId: undefined,
       encryptedStorageState: existing?.encryptedStorageState,
@@ -484,7 +489,7 @@ export class BotIdentityManager {
       profileDir: resolvedProfileDir,
       maxConcurrentSessions: resolvedProfileDir
         ? 1
-        : (input.maxConcurrentSessions ?? existing?.maxConcurrentSessions ?? 1),
+        : (input.maxConcurrentSessions ?? existing?.maxConcurrentSessions ?? getDefaultBotMaxConcurrentSessions()),
       activeSessionCount: existing?.activeSessionCount ?? 0,
       assignedWorkerId: input.assignedWorkerId ?? existing?.assignedWorkerId,
       encryptedStorageState: existing?.encryptedStorageState,
@@ -544,6 +549,9 @@ export class BotIdentityManager {
       email: cleanEmail,
       workspaceDomain,
       profileStorageReference: existing.profileStorageReference || `prof_${existing.id}`,
+      maxConcurrentSessions: existing.profileDir
+        ? 1
+        : Math.max(existing.maxConcurrentSessions ?? 1, getDefaultBotMaxConcurrentSessions()),
       encryptedStorageState,
       authStatus: 'VALID',
       identityStatus: 'READY',
