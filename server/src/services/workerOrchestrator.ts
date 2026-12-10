@@ -464,6 +464,32 @@ export class WorkerOrchestrator {
     const cfg = getOrchestratorConfig();
     const reclaimedLeases = await this.db.reclaimExpiredReservations(staleReservationMs).catch(() => 0);
 
+    // Release any BUSY worker whose activeMeetingId has already reached a terminal session state
+    const terminalStates = new Set([
+      'COMPLETED',
+      'FAILED',
+      'CANCELLED',
+      'JOIN_FAILED',
+      'ADMISSION_TIMEOUT',
+      'ACCESS_DENIED',
+      'AUTHENTICATION_REQUIRED',
+      'ORGANIZATION_POLICY_BLOCKED',
+    ]);
+    const currentWorkers = await this.db.getWorkers().catch(() => []);
+    for (const w of currentWorkers) {
+      if (w.status === 'BUSY' && w.activeMeetingId) {
+        const sess = await this.db.getSessionById(w.activeMeetingId).catch(() => null);
+        if (sess && terminalStates.has(sess.state)) {
+          await this.releaseWorkerSlot(
+            w.workerId,
+            w.activeMeetingId,
+            sess.state === 'COMPLETED' ? 'COMPLETED' : 'FAILED',
+            sess.errorMessage || sess.state
+          ).catch(() => {});
+        }
+      }
+    }
+
     if (cfg.mode !== 'pool') {
       await this.syncDynamicHandlesFromDb().catch(() => {});
     }
@@ -667,7 +693,7 @@ export class WorkerOrchestrator {
           : []),
       ];
 
-      const runRes = await callAwsEcsApi<{ tasks?: Array<{ taskArn?: string }> }>(cfg, 'RunTask', {
+      const runRes = await callAwsEcsApi<{ tasks?: Array<{ taskArn?: string }>; failures?: unknown[] }>(cfg, 'RunTask', {
         cluster: cfg.ecsCluster,
         taskDefinition: cfg.ecsTaskDefinition,
         launchType: 'FARGATE',
@@ -689,7 +715,10 @@ export class WorkerOrchestrator {
         },
       });
       taskArn = runRes.tasks?.[0]?.taskArn || '';
-      if (!taskArn) return null;
+      if (!taskArn) {
+        console.warn('[ORCHESTRATOR] AWS ECS RunTask returned no task:', JSON.stringify(runRes.failures || runRes));
+        return null;
+      }
 
       const endpointUrl = await this.waitForEcsWorkerReady(cfg, workerId, taskArn);
       if (!endpointUrl) {
