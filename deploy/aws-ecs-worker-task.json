@@ -14,6 +14,15 @@
       "portMappings": [
         { "containerPort": 9223, "protocol": "tcp" }
       ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/sampark-meeting-worker",
+          "awslogs-region": "ap-south-1",
+          "awslogs-stream-prefix": "chrome-cdp",
+          "awslogs-create-group": "true"
+        }
+      },
       "healthCheck": {
         "command": [
           "CMD-SHELL",
@@ -34,6 +43,15 @@
       "dependsOn": [
         { "containerName": "chrome-cdp", "condition": "HEALTHY" }
       ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/sampark-meeting-worker",
+          "awslogs-region": "ap-south-1",
+          "awslogs-stream-prefix": "meeting-bot",
+          "awslogs-create-group": "true"
+        }
+      },
       "environment": [
         { "name": "NODE_ENV", "value": "production" },
         { "name": "GOOGLE_CHROME_CDP_URL", "value": "http://127.0.0.1:9223" },
