@@ -92,6 +92,7 @@ export interface MeetingSummary {
   videoUrl?: string;
   botEmail?: string;
   botDisplayName?: string;
+  identityMode?: string;
   audioQualityState?: 'AUDIO_VALID' | 'AUDIO_DEGRADED' | 'AUDIO_SILENT' | 'AUDIO_MISSING';
   audioQualityReason?: string;
   summaryTemplate?: SummaryTemplateType;

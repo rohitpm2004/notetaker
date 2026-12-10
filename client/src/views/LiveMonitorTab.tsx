@@ -7,6 +7,7 @@ import {
   Video,
   CheckCircle2,
   Cpu,
+  Mail,
 } from 'lucide-react';
 import {
   getPlainEnglishStateMessage,
@@ -16,7 +17,7 @@ import {
 } from '../types/meeting';
 
 interface LiveMonitorTabProps {
-  activeMeeting: MeetingSummary | null;
+  activeMeetings: MeetingSummary[];
   workers?: WorkerInfo[];
   loading: boolean;
   onEndCall: (meetingId: string) => void;
@@ -25,13 +26,13 @@ interface LiveMonitorTabProps {
 }
 
 export const LiveMonitorTab: React.FC<LiveMonitorTabProps> = ({
-  activeMeeting,
+  activeMeetings,
   loading,
   onEndCall,
   onCancelMeeting,
   onSwitchTab,
 }) => {
-  if (!activeMeeting) {
+  if (!activeMeetings || activeMeetings.length === 0) {
     return (
       <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center shadow-sm">
         <div className="w-16 h-16 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600 mx-auto mb-4">
@@ -51,12 +52,24 @@ export const LiveMonitorTab: React.FC<LiveMonitorTabProps> = ({
     );
   }
 
-  const state = activeMeeting.lifecycleState || activeMeeting.status;
-  const diagnosticCode = getSafeDiagnosticCode(activeMeeting);
-  const plainStatusMessage = getPlainEnglishStateMessage(state, diagnosticCode || undefined);
-
   return (
     <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-bold text-slate-700 uppercase tracking-wider">
+          Active Live Calls ({activeMeetings.length})
+        </h2>
+      </div>
+
+      {activeMeetings.map((activeMeeting) => {
+        const state = activeMeeting.lifecycleState || activeMeeting.status;
+        const diagnosticCode = getSafeDiagnosticCode(activeMeeting);
+        const plainStatusMessage = getPlainEnglishStateMessage(state, diagnosticCode || undefined);
+        const joinedBotEmail =
+          activeMeeting.botEmail ||
+          (activeMeeting.identityMode === 'GUEST_BEST_EFFORT' ? 'Guest Mode' : 'Auto-Selecting');
+
+        return (
+      <div key={activeMeeting.id} className="space-y-4">
       {/* Live Meeting Banner */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-5">
@@ -95,7 +108,7 @@ export const LiveMonitorTab: React.FC<LiveMonitorTabProps> = ({
         </div>
 
         {/* Telemetry Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mt-5">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 mt-5">
           <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-100">
             <span className="text-[11px] font-semibold text-slate-500 uppercase">Current State</span>
             <p className="text-sm font-bold text-slate-900 mt-0.5 flex items-center gap-1.5">
@@ -105,10 +118,18 @@ export const LiveMonitorTab: React.FC<LiveMonitorTabProps> = ({
           </div>
 
           <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-100">
+            <span className="text-[11px] font-semibold text-slate-500 uppercase">Bot Account Email</span>
+            <p className="text-xs font-bold text-slate-900 mt-1 flex items-center gap-1.5 font-mono truncate" title={joinedBotEmail}>
+              <Mail className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+              <span className="truncate">{joinedBotEmail}</span>
+            </p>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-100">
             <span className="text-[11px] font-semibold text-slate-500 uppercase">Allocated Worker</span>
-            <p className="text-sm font-bold text-slate-900 mt-0.5 flex items-center gap-1.5 font-mono">
-              <Cpu className="w-3.5 h-3.5 text-indigo-500" />
-              {activeMeeting.workerId || 'Auto-Allocating'}
+            <p className="text-sm font-bold text-slate-900 mt-0.5 flex items-center gap-1.5 font-mono truncate" title={activeMeeting.workerId || 'Auto-Allocating'}>
+              <Cpu className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+              <span className="truncate">{activeMeeting.workerId || 'Auto-Allocating'}</span>
             </p>
           </div>
 
@@ -200,6 +221,9 @@ export const LiveMonitorTab: React.FC<LiveMonitorTabProps> = ({
           </p>
         </div>
       </div>
+      </div>
+        );
+      })}
     </div>
   );
 };

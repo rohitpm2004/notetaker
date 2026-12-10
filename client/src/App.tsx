@@ -134,23 +134,20 @@ function DashboardApp() {
   const targetMeetingIdRef = useRef<string | null>(targetMeetingId);
   targetMeetingIdRef.current = targetMeetingId;
 
-  // Derived active meeting object (first live session)
-  const activeMeeting = useMemo(() => {
-    return (
-      meetings.find((m) =>
-        [
-          'PREPARING',
-          'JOINING',
-          'WAITING_FOR_ADMISSION',
-          'IN_MEETING',
-          'RECORDING',
-          'EMPTY_GRACE_PERIOD',
-          'FINALIZING',
-          'PROCESSING',
-          'QUEUED',
-        ].includes(m.lifecycleState || m.status)
-      ) || null
-    );
+  // Derived active meetings list (all live/queued sessions)
+  const activeMeetings = useMemo(() => {
+    const LIVE = new Set([
+      'PREPARING',
+      'JOINING',
+      'WAITING_FOR_ADMISSION',
+      'IN_MEETING',
+      'RECORDING',
+      'EMPTY_GRACE_PERIOD',
+      'FINALIZING',
+      'PROCESSING',
+      'QUEUED',
+    ]);
+    return meetings.filter((m) => LIVE.has(m.lifecycleState || m.status));
   }, [meetings]);
 
   const isAdmin = user?.role === 'ADMIN';
@@ -997,7 +994,7 @@ function DashboardApp() {
       <NavigationTabs
         activeTab={activeTab}
         onTabChange={setActiveTab}
-        activeMeetingCount={activeMeeting ? 1 : 0}
+        activeMeetingCount={activeMeetings.length}
         isAdmin={isAdmin}
       />
 
@@ -1038,7 +1035,7 @@ function DashboardApp() {
 
         {activeTab === 'live' && (
           <LiveMonitorTab
-            activeMeeting={activeMeeting}
+            activeMeetings={activeMeetings}
             workers={workers}
             loading={loading}
             onEndCall={handleEndCall}

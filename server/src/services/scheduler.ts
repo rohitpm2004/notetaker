@@ -489,6 +489,7 @@ export class MeetingScheduler {
           eligibilityStatus: selectedEligibility,
           joinEligibilityNote: eligibilityNote,
           botDisplayName: effectiveDisplayName,
+          botEmail: selectedBotRecord?.email || (selectedIdentityMode === 'GUEST_BEST_EFFORT' ? 'Guest Mode' : undefined),
         });
 
         const dispatchTs = new Date();

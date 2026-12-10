@@ -3489,6 +3489,7 @@ export class DatabaseService {
       joinEligibilityNote?: string;
       eligibilityStatus?: MeetingEligibilityStatus;
       botDisplayName?: string;
+      botEmail?: string;
     }
   ): Promise<void> {
     const local = this.sessionStore.get(sessionId);
@@ -3498,6 +3499,7 @@ export class DatabaseService {
       if (updates.joinEligibilityNote !== undefined) local.joinEligibilityNote = updates.joinEligibilityNote;
       if (updates.eligibilityStatus !== undefined) local.eligibilityStatus = updates.eligibilityStatus;
       if (updates.botDisplayName !== undefined) local.botDisplayName = updates.botDisplayName;
+      if (updates.botEmail !== undefined) local.botEmail = updates.botEmail;
     }
     if (this.pool && this.isPgConnected) {
       await this.pool.query(
@@ -3507,6 +3509,7 @@ export class DatabaseService {
              join_eligibility_note = COALESCE($4, join_eligibility_note),
              eligibility_status = COALESCE($5, eligibility_status),
              bot_display_name = COALESCE($6, bot_display_name),
+             bot_email = COALESCE($7, bot_email),
              updated_at = NOW()
          WHERE id = $1`,
         [
@@ -3516,6 +3519,7 @@ export class DatabaseService {
           updates.joinEligibilityNote || null,
           updates.eligibilityStatus || null,
           updates.botDisplayName || null,
+          updates.botEmail || null,
         ]
       );
     }
